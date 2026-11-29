@@ -21,7 +21,7 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           "Y": (-5, 120), "Z": (-60, 125)}, CMD_ESTOP="q", MIN_INTERVAL=0,
           EncoderResetWorkflow=EncoderResetWorkflow, X_ZERO=0, X_HOME=-5, Y_HOME=0,
           fmt_pos=lambda value: f"{value:g}",
-          SCAN_READY="NETSCAN_SERVER_READY")
+          SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH")
 for node in TREE.body:
     if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id.endswith("PATTERN")
@@ -697,6 +697,7 @@ class IntegrationTests(unittest.TestCase):
                         _reset_channel_guard=None, _scan_event_channel=None,
                         _maintenance_pending=set(), _pending={}, _retry_timers={},
                         _auto_active=False, flash_on=False, _press_ink_repeat_enabled=False,
+                        _timed_flash_channel=None, _timed_flash_after=None,
                         _press_ink_repeat_after=None, _flash_pausing=False, _flash_wait_off=False,
                         _flash_after=None, _flash_wait_after=None, _server_stop_after=None,
                         positions={"X": 0, "Y": 0, "Z": 0}, _closing=False,
@@ -725,7 +726,7 @@ class IntegrationTests(unittest.TestCase):
                      "_unlock_auto_group", "_play_finish_sound", "_remove_event"):
             setattr(w, name, mock.Mock())
         for name in ("status_var", "uv_btn", "roller_btn", "last_report_var", "connect_btn",
-                     "scan_btn", "scan_ready_var", "event_list", "event_count_var",
+                     "scan_btn", "flash_btn", "event_list", "event_count_var",
                      "cycle_info_var", "eta_var", "pause_btn"):
             setattr(w, name, mock.Mock())
         w.event_queue = []
@@ -1023,28 +1024,71 @@ class IntegrationTests(unittest.TestCase):
         self.response("OK RESET_ENCODER TOKEN=7 ENC=1048576")
         self.assertFalse(self.w.sender.commands)
 
-    def test_disconnect_callbacks_and_manual_disconnect_cancel(self):
-        for target in ("plc_callback", "mfc_callback", "plc_manual", "mfc_manual"):
+    def test_disconnect_callbacks_cancel_reset(self):
+        for target in ("plc", "mfc"):
             with self.subTest(target=target):
                 self.setUp()
                 self.start()
                 self.response("OK ENCODER_RESET_BEGIN TOKEN=7")
                 self.w.sender.flush()
-                if target == "plc_callback":
+                if target == "plc":
                     self.w.sender.connected = False
                     self.w._on_state_change(False, "lost")
-                elif target == "mfc_callback":
+                else:
                     self.w.scan.connected = False
                     self.w._on_scan_state(False, "lost")
-                elif target == "plc_manual":
-                    self.w._toggle_connect()
-                else:
-                    self.w._toggle_scan()
                 self.assertFalse(self.w._encoder_active())
                 self.assertFalse(self.clock.timers)
-                self.assertEqual(("PLC", "q") in self.events, target != "plc_callback")
-                if target != "mfc_callback":
+                self.assertEqual(("PLC", "q") in self.events, target == "mfc")
+                if target == "plc":
                     self.assertIn(("MFC", "ENCODER_RESET_CANCEL TOKEN=7"), self.events)
+
+    def test_continuous_flash_has_no_timer_and_stops_on_second_click(self):
+        self.w.scan.send = lambda line: self.w.scan._send_on_socket(self.w.scan.sock, line)
+        self.w._toggle_manual_flash()
+        self.response("OK FLASH BEFORE=OFF AFTER=ON")
+        self.clock.advance(3)
+        self.assertTrue(self.w.flash_on)
+        self.assertEqual(self.events, [("MFC", "FLASH")])
+        self.w._toggle_manual_flash()
+        self.response("OK FLASH BEFORE=ON AFTER=OFF")
+        self.assertFalse(self.w.flash_on)
+        self.assertEqual(self.events, [("MFC", "FLASH"), ("MFC", "FLASH")])
+
+    def test_timed_flash_starts_timer_only_after_on_ack_and_stops_once(self):
+        self.w._start_timed_flash()
+        self.w._start_timed_flash()
+        self.w._toggle_manual_flash()
+        self.assertEqual(self.events, [("MFC", "FLASH")])
+        self.assertFalse(self.clock.timers)
+        self.response("OK FLASH BEFORE=OFF AFTER=ON")
+        self.clock.advance(1.99)
+        self.assertEqual(self.events, [("MFC", "FLASH")])
+        self.clock.advance(0.02)
+        self.assertEqual(self.events, [("MFC", "FLASH"), ("MFC", "FLASH")])
+        self.response("OK FLASH BEFORE=ON AFTER=OFF")
+        self.assertFalse(self.w.flash_on)
+        self.assertIsNone(self.w._timed_flash_channel)
+        self.assertFalse(self.clock.timers)
+
+    def test_timed_flash_does_not_send_stop_on_reconnected_socket(self):
+        self.w._start_timed_flash()
+        self.response("OK FLASH BEFORE=OFF AFTER=ON")
+        self.w.scan.sock = object()
+        self.w._on_scan_state(True, "reconnected")
+        self.clock.advance(3)
+        self.assertEqual(self.events, [("MFC", "FLASH")])
+        self.assertIsNone(self.w._timed_flash_channel)
+
+    def test_connected_buttons_do_not_disconnect_or_cancel_reset(self):
+        self.start()
+        self.w._connect_in_background = mock.Mock()
+        self.w._connect_plc()
+        self.w._connect_mfc()
+        self.assertTrue(self.w.sender.connected)
+        self.assertTrue(self.w.scan.connected)
+        self.assertTrue(self.w._encoder_active())
+        self.w._connect_in_background.assert_not_called()
 
     def test_custom_and_maintenance_commands_blocked_during_reset(self):
         self.start()

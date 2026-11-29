@@ -532,15 +532,18 @@ class ScanCallbackTests(unittest.TestCase):
         window = next(node for node in TREE.body
                       if isinstance(node, ast.ClassDef) and node.name == "MainWindow")
         callbacks = [node for node in window.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"_on_scan_state", "_on_scan_ready"}]
-        cls.callbacks = {}
+                     and node.name in {"_on_scan_state", "_on_scan_ready",
+                                       "_set_connection_color", "_connect_in_background"}]
+        cls.callbacks = {"threading": threading}
         exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(SOURCE), "exec"),
              cls.callbacks)
 
     def window(self, connected, ready):
         return types.SimpleNamespace(
             scan=types.SimpleNamespace(connected=connected, ready=ready),
-            scan_btn=mock.Mock(), scan_ready_var=mock.Mock(),
+            _timed_flash_channel=None, _maintenance_pending=set(),
+            scan_btn=mock.Mock(),
+            _set_connection_color=self.callbacks["_set_connection_color"].__func__,
             _append_log=mock.Mock(), _set_press_ink_repeat=mock.Mock(),
             _press_ink_repeat_enabled=True, _press_ink_repeat_after=None,
             _post_ui=lambda callback, *args: callback(*args))
@@ -548,22 +551,34 @@ class ScanCallbackTests(unittest.TestCase):
     def test_old_disconnect_callback_keeps_current_connection_ready(self):
         window = self.window(True, True)
         self.callbacks["_on_scan_state"](window, False, "旧通道断开")
-        window.scan_btn.config.assert_called_once_with(text="断开")
-        window.scan_ready_var.set.assert_called_once_with("就绪 (NETSCAN_SERVER_READY)")
+        window.scan_btn.config.assert_called_once_with(bg="#15803d", activebackground="#15803d")
         window._set_press_ink_repeat.assert_not_called()
 
     def test_old_ready_callback_cannot_mark_disconnected_channel_ready(self):
         window = self.window(False, False)
         self.callbacks["_on_scan_ready"](window)
-        window.scan_ready_var.set.assert_not_called()
+        window.scan_btn.config.assert_not_called()
         window._append_log.assert_not_called()
 
     def test_old_connected_callback_cannot_hide_current_disconnect(self):
         window = self.window(False, False)
         self.callbacks["_on_scan_state"](window, True, "旧通道已连接")
-        window.scan_btn.config.assert_called_once_with(text="连接")
-        window.scan_ready_var.set.assert_called_once_with("未连接")
+        window.scan_btn.config.assert_called_once_with(bg="#b91c1c", activebackground="#b91c1c")
         window._set_press_ink_repeat.assert_called_once_with(False)
+
+    def test_repeated_clicks_start_only_one_connection_until_attempt_finishes(self):
+        window = self.window(False, False)
+        window._connecting_clients = set()
+        client = mock.Mock()
+        connect = self.callbacks["_connect_in_background"]
+        with mock.patch.object(threading, "Thread") as worker:
+            connect(window, client, "127.0.0.1", 1234)
+            connect(window, client, "127.0.0.1", 1234)
+            worker.assert_called_once()
+            worker.call_args.kwargs["target"]()
+            client.connect.assert_called_once_with("127.0.0.1", 1234)
+            connect(window, client, "127.0.0.1", 1234)
+            self.assertEqual(worker.call_count, 2)
 
 
 if __name__ == "__main__":

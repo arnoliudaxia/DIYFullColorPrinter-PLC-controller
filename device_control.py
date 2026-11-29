@@ -58,8 +58,6 @@ LAYER_START_PATTERN = re.compile(r"EVENT LAYER_START LAYER=(\d+)")
 PASS_READY_PATTERN = re.compile(
     # STEP 由扫描服务器以微米表示，可能带小数（例如 -8.975）。
     r"EVENT PASS_READY CURRENT=(\d+) TOTAL=(\d+) STEP=([+-]?\d+(?:\.\d+)?) EMPTY=(\d+)")
-PASS_REMAINING_ZERO_PATTERN = re.compile(
-    r"EVENT PASS_REMAINING_ZERO LAYER=(\d+) PASS=(\d+) REMAINING=0")
 
 # ---------- 配置文件 ----------
 
@@ -212,7 +210,7 @@ _DEFAULT_PASS_STOP_WAIT_SECONDS = 2.0
 
 
 def _load_pass_stop_wait_seconds(cfg: dict) -> float:
-    """PASS 急停后的等待时间（秒），来自 auto_cycle.pass_stop_wait_seconds。"""
+    """PASS 到达 X 终点后的等待时间（秒），来自 auto_cycle.pass_stop_wait_seconds。"""
     try:
         seconds = float(cfg["auto_cycle"]["pass_stop_wait_seconds"])
         if seconds < 0:
@@ -903,12 +901,15 @@ class MainWindow(tk.Tk):
         self._reset_widget_states = []
         self._maintenance_pending = set()
         self._plc_status_socket = None
+        self._connecting_clients = set()
 
         # 位置/开关状态以设备周期性上报的状态帧为准
         self.positions = {axis: 0.0 for axis in AXIS_LIMITS}
         self.uv_on = False
         self.roller_on = False
         self.flash_on = False  # 闪喷状态，以服务器回送的 AFTER 为准
+        self._timed_flash_channel = None
+        self._timed_flash_after = None
         # 手动压墨循环：成功发送一次压墨命令后，在 2 倍压墨时长后再次发送
         self._press_ink_repeat_enabled = False
         self._press_ink_repeat_after = None
@@ -949,7 +950,7 @@ class MainWindow(tk.Tk):
         self._flash_after = None      # 闪喷恢复定时器 id
         self._flash_wait_off = False  # 是否正在等待结束闪喷回送
         self._flash_wait_after = None # 结束闪喷回送超时定时器 id
-        self._server_stop_after = None  # 每次 PASS_REMAINING_ZERO 急停后的 2s 等待
+        self._server_stop_after = None  # PASS 到达 X 终点后的等待定时器
         self._auto_eta = 0.0          # 本次自动循环预计完成时间 (s)
         self.eta_var = tk.StringVar(value="")  # 预计完成时间显示
         self.auto_count_var = tk.StringVar(
@@ -988,7 +989,6 @@ class MainWindow(tk.Tk):
         right_col.grid(row=0, column=1, sticky="nsew")
 
         self._build_connection_frame(left_col)
-        self._build_scan_frame(left_col)
         self._build_device_frame(left_col)
         self._build_log_frame(left_col)
         self._build_axis_frame(right_col)
@@ -1033,30 +1033,29 @@ class MainWindow(tk.Tk):
                 self.after(20, self._drain_ui_queue)
 
     def _auto_connect(self):
-        if not self.sender.connected:
-            self._toggle_connect()
-        if not self.scan.connected:
-            self._toggle_scan()
+        self._connect_plc()
+        self._connect_mfc()
 
     # ---------- UI 构建 ----------
 
     def _build_connection_frame(self, parent):
-        frame = ttk.LabelFrame(parent, text="连接设置")
+        frame = ttk.Frame(parent)
         frame.pack(fill="x", padx=8, pady=6)
 
-        self.connect_btn = ttk.Button(frame, text="连接", command=self._toggle_connect)
-        self.connect_btn.grid(row=0, column=0, padx=8, pady=6)
+        for attr, label, command in (
+            ("connect_btn", "PLC控制器", self._connect_plc),
+            ("scan_btn", "MFC上位机", self._connect_mfc),
+        ):
+            button = tk.Button(frame, text=label, command=command, width=14,
+                               fg="white", activeforeground="white")
+            self._set_connection_color(button, False)
+            button.pack(side="left", padx=(0, 6), pady=2)
+            setattr(self, attr, button)
 
-    def _build_scan_frame(self, parent):
-        frame = ttk.LabelFrame(parent, text="打印服务进程")
-        frame.pack(fill="x", padx=8, pady=4)
-
-        self.scan_btn = ttk.Button(frame, text="连接", command=self._toggle_scan)
-        self.scan_btn.grid(row=0, column=0, padx=8, pady=6)
-
-        self.scan_ready_var = tk.StringVar(value="未连接")
-        ttk.Label(frame, textvariable=self.scan_ready_var,
-                  foreground="gray").grid(row=1, column=0, columnspan=5, sticky="w", padx=4, pady=2)
+    @staticmethod
+    def _set_connection_color(button, connected):
+        color = "#15803d" if connected else "#b91c1c"
+        button.config(bg=color, activebackground=color)
 
     def _build_axis_frame(self, parent):
         frame = ttk.LabelFrame(parent, text="轴控制（位置来自设备周期性上报）")
@@ -1230,11 +1229,16 @@ class MainWindow(tk.Tk):
                                    command=self._emergency_stop)
         self.estop_btn.pack(side="left", padx=16, pady=8)
 
-        # 闪喷 / 压墨 按钮独立一行
+        flash_row = ttk.Frame(frame)
+        flash_row.pack(fill="x")
+        self.flash_btn = ttk.Button(flash_row, text="持续闪喷: 关", width=16,
+                                    command=self._toggle_manual_flash)
+        self.flash_btn.pack(side="left", padx=12, pady=4)
+        ttk.Button(flash_row, text="闪喷 2 秒", width=14,
+                   command=self._start_timed_flash).pack(side="left", padx=4, pady=4)
+
         row1b = ttk.Frame(frame)
         row1b.pack(fill="x")
-        self.flash_btn = ttk.Button(row1b, text="闪喷: 关", width=14, command=self._send_flash)
-        self.flash_btn.pack(side="left", padx=12, pady=8)
         self.press_ink_btn = ttk.Button(row1b, text="压墨", width=12,
                                         command=self._send_press_ink)
         self.press_ink_btn.pack(side="left", padx=(12, 4), pady=8)
@@ -1305,21 +1309,26 @@ class MainWindow(tk.Tk):
 
     # ---------- 连接 ----------
 
-    def _toggle_connect(self):
-        if self.sender.connected:
-            self._abort_encoder_reset("手动断开 PLC")
-            self.sender.disconnect()
-        else:
-            threading.Thread(target=self.sender.connect,
-                             args=(DEVICE_HOST, DEVICE_PORT), daemon=True).start()
+    def _connect_in_background(self, client, host, port):
+        if client in self._connecting_clients:
+            return
+        self._connecting_clients.add(client)
 
-    def _toggle_scan(self):
-        if self.scan.connected:
-            self._abort_encoder_reset("手动断开 MFC")
-            self.scan.disconnect()
-        else:
-            threading.Thread(target=self.scan.connect,
-                             args=(SCAN_SERVER_HOST, SCAN_SERVER_PORT), daemon=True).start()
+        def connect():
+            try:
+                client.connect(host, port)
+            finally:
+                self._post_ui(self._connecting_clients.discard, client)
+
+        threading.Thread(target=connect, daemon=True).start()
+
+    def _connect_plc(self):
+        if not self.sender.connected:
+            self._connect_in_background(self.sender, DEVICE_HOST, DEVICE_PORT)
+
+    def _connect_mfc(self):
+        if not self.scan.connected:
+            self._connect_in_background(self.scan, SCAN_SERVER_HOST, SCAN_SERVER_PORT)
 
     # ---------- 扫描服务器回调 ----------
 
@@ -1336,10 +1345,14 @@ class MainWindow(tk.Tk):
             if (getattr(self, "_reset_workflow", None) is not None
                     and self._encoder_active() and not self._reset_ready()):
                 self._abort_encoder_reset("MFC 连接断开/切换")
-            self.scan_btn.config(text="断开" if current_connected else "连接")
-            self.scan_ready_var.set(
-                "就绪 (NETSCAN_SERVER_READY)" if current_connected and self.scan.ready
-                else "等待就绪帧..." if current_connected else "未连接")
+            self._set_connection_color(self.scan_btn, current_connected)
+            if not current_connected:
+                self._maintenance_pending.discard("FLASH")
+            if (self._timed_flash_channel is not None and
+                    (not current_connected or self.scan.sock is not self._timed_flash_channel)):
+                self._cancel_timed_flash()
+                self._maintenance_pending.discard("FLASH")
+                self._append_log("[闪喷] 2 秒闪喷连接中断，无法确认关闭，请检查 MFC 闪喷状态\n")
             self._append_log(f"[扫描] {msg}\n")
             if not current_connected and (self._press_ink_repeat_enabled
                                   or self._press_ink_repeat_after is not None):
@@ -1351,20 +1364,55 @@ class MainWindow(tk.Tk):
         def update():
             if not self.scan.connected or not self.scan.ready:
                 return  # 忽略已断开的旧通道延迟到达的UI回调。
-            self.scan_ready_var.set("就绪 (NETSCAN_SERVER_READY)")
             self._append_log("[扫描] 收到就绪帧: NETSCAN_SERVER_READY\n")
         self._post_ui(update)
 
-    def _send_flash(self):
-        """发送闪喷命令 FLASH\r\n 到扫描服务器"""
-        if self._encoder_active():
+    def _toggle_manual_flash(self):
+        if self._timed_flash_channel is not None or "FLASH" in self._maintenance_pending:
             return
-        if not self.scan.connected:
+        self._send_flash()
+
+    def _start_timed_flash(self):
+        if (self._encoder_active() or self._auto_active or self.flash_on
+                or self._timed_flash_channel is not None or "FLASH" in self._maintenance_pending):
+            return
+        channel = self.scan.sock
+        if channel is None:
             messagebox.showwarning("提示", "扫描服务器未连接")
             return
-        if self.scan.send(f"{CMD_FLASH}\r\n"):
+        if self._send_flash(channel):
+            self._timed_flash_channel = channel
+
+    def _cancel_timed_flash(self):
+        if self._timed_flash_after is not None:
+            self.after_cancel(self._timed_flash_after)
+            self._timed_flash_after = None
+        self._timed_flash_channel = None
+
+    def _stop_timed_flash(self):
+        channel = self._timed_flash_channel
+        if self._timed_flash_after is not None:
+            self.after_cancel(self._timed_flash_after)
+            self._timed_flash_after = None
+        if channel is not None and self.flash_on and not self._send_flash(channel):
+            self._cancel_timed_flash()
+            self._append_log("[闪喷] 自动关闭发送失败，请检查 MFC 闪喷状态\n")
+
+    def _send_flash(self, channel=None):
+        """FLASH 是切换命令；指定通道时绝不向重连后的 socket 发送。"""
+        if self._encoder_active() or (channel is None and self._timed_flash_channel is not None):
+            return False
+        if not self.scan.connected:
+            if channel is None:
+                messagebox.showwarning("提示", "扫描服务器未连接")
+            return False
+        command = f"{CMD_FLASH}\r\n"
+        sent = (self.scan.send(command) if channel is None
+                else self.scan._send_on_socket(channel, command))
+        if sent:
             self._maintenance_pending.add("FLASH")
             self._append_log(f"[闪喷] 发送: {CMD_FLASH}\r\n")
+        return sent
 
     def _select_press_ink_time(self):
         """切换压墨时长预设按钮，更新当前时长"""
@@ -1512,7 +1560,7 @@ class MainWindow(tk.Tk):
                 layer = int(m.group(1))
                 self._append_log(f"[图层] LAYER_START LAYER={layer}\n")
                 if (self._auto_active and self._auto_mode == "server"):
-                    # 新层事件优先级最高：丢弃上一层残留 PASS/ZERO，
+                    # 新层事件优先级最高：丢弃上一层残留的 PASS_READY，
                     # 立即切换到当前层定位流程。
                     self._pending.clear()
                     self._cancel_all_axis_retries()
@@ -1521,8 +1569,7 @@ class MainWindow(tk.Tk):
                     self._auto_uv_update()
                     self.event_queue = deque(
                         (ts, ev) for ts, ev in self.event_queue
-                        if not (PASS_READY_PATTERN.fullmatch(ev)
-                                or PASS_REMAINING_ZERO_PATTERN.fullmatch(ev))
+                        if not PASS_READY_PATTERN.fullmatch(ev)
                     )
                     self.event_list.delete(0, "end")
                     for ts, ev in self.event_queue:
@@ -1552,14 +1599,6 @@ class MainWindow(tk.Tk):
                     f"[PASS] 就绪 CURRENT={cur} TOTAL={total} STEP={step} EMPTY={empty}\n")
                 self._try_start_pass(line.strip(), cur, total, step, empty)
                 return
-            m = PASS_REMAINING_ZERO_PATTERN.fullmatch(line.strip())
-            if m:
-                layer, pass_no = (int(value) for value in m.groups())
-                self._append_log(
-                    f"[PASS] 剩余列数归零 LAYER={layer} PASS={pass_no}\n")
-                # ZERO 事件仅作日志记录；PASS 完成以 X 到达终点为准。
-                self._remove_event(line.strip())
-                return
             if "PRESS_INK" in line:
                 if re.fullmatch(r"OK PRESS_INK SECONDS=\d+(?:\.\d+)? "
                                 r"RESULT=\w+ STATE=OFF", line.strip()):
@@ -1567,12 +1606,22 @@ class MainWindow(tk.Tk):
                 # 接受回复不能当成完成；仅确认最终 OFF 后解除维护门禁。
                 self._append_log(f"[压墨] {line}\n")
                 return
+            if line.startswith("ERR FLASH "):
+                self._maintenance_pending.discard("FLASH")
+                if self._timed_flash_channel is not None:
+                    self._cancel_timed_flash()
+                return
             m = FLASH_RESPONSE_PATTERN.fullmatch(line.strip())
             if m:
                 self._maintenance_pending.discard("FLASH")
                 before, after = m.group(1), m.group(2)
                 self.flash_on = after == "ON"
-                self.flash_btn.config(text=f"闪喷: {'开' if self.flash_on else '关'}")
+                self.flash_btn.config(text=f"持续闪喷: {'开' if self.flash_on else '关'}")
+                if self._timed_flash_channel is not None and channel is self._timed_flash_channel:
+                    if self.flash_on and before == "OFF" and self._timed_flash_after is None:
+                        self._timed_flash_after = self.after(2000, self._stop_timed_flash)
+                    elif not self.flash_on:
+                        self._cancel_timed_flash()
                 self._append_log(f"[闪喷] 状态: {before} -> {after}\n")
                 if self._flash_wait_off and not self.flash_on:
                     # 结束闪喷已确认关闭，继续移动 X
@@ -2212,7 +2261,7 @@ class MainWindow(tk.Tk):
         if (self._auto_mode == "server"
                 and self._auto_leg == "server_flash_pause"):
             self._append_log(
-                "[自动] 维护闪喷完成，开始急停后的配置等待\n")
+                "[自动] 维护闪喷完成，开始终点后的配置等待\n")
             self._start_server_stop_wait()
             return
         self._auto_leg = "home"
@@ -2310,7 +2359,7 @@ class MainWindow(tk.Tk):
             f"[自动] 使用配置文件的 X 终点位置 {fmt_pos(target)}\n")
         self.sender.send_command(f"X={fmt_pos(target)}")
         self._wait_target("X", target)
-        # 服务器模式不再依赖 PASS_REMAINING_ZERO，X 到位即完成 PASS。
+        # 服务器模式以 X 到达终点作为 PASS 完成条件。
 
     def _try_start_pass(self, received_event=None, current=None, total=None,
                         step=None, empty=None):
@@ -2400,70 +2449,6 @@ class MainWindow(tk.Tk):
         self._wait_target("X", X_HOME)
         self._auto_uv_update()
 
-    def _stop_x_on_pass_remaining_zero(self, event=None, layer=None, pass_no=None):
-        """只用当前执行层/PASS 的 ZERO 事件急停 X；早到事件保留在队列。"""
-        if not (self._auto_active
-                and self._auto_mode == "server"
-                and self._auto_leg in ("end", "wait_pass_zero")):
-            return False
-        if event is None:
-            for _, queued_event in self.event_queue:
-                match = PASS_REMAINING_ZERO_PATTERN.fullmatch(queued_event)
-                if not match:
-                    continue
-                queued_layer, queued_pass = (
-                    int(value) for value in match.groups())
-                if (queued_layer == self._active_layer
-                        and queued_pass == self._pass_current):
-                    event = queued_event
-                    layer = queued_layer
-                    pass_no = queued_pass
-                    break
-        # X 到位后处于 wait_pass_zero 时，层号可能因事件时序尚未同步；
-        # 当前正在等待的 PASS 号优先，允许层号随后再更新。
-        layer_ok = (layer == self._active_layer or self._auto_leg == "wait_pass_zero")
-        if (event is None or not layer_ok or pass_no != self._pass_current):
-            return False
-        if self.auto_uv_var.get():
-            # 自动 UV 模式不急停；事件到达后消费并衔接终点后的处理。
-            self._remove_event(event)
-            if self._auto_leg == "wait_pass_zero":
-                self._auto_leg = "end"
-                self._auto_advance()
-            return True
-        self._remove_event(event)
-        self._pending.pop("X", None)
-        self.sender.send_urgent(CMD_ESTOP)
-        # 匹配事件被消费并真正发送 q 时才计数，避免早到、重复或不匹配事件误计。
-        self._flash_count += 1
-        self._update_auto_counts()
-        self._auto_uv_update()
-        self._append_log(
-            f"[自动] LAYER={layer} PASS={pass_no} 剩余列数变为 0，"
-            f"已发送 q 停止 X；闪喷计数={self._flash_count}\n")
-        if (self.flash_maintain_var.get()
-                and self._flash_count >= self._flash_interval):
-            self._flash_count = 0
-            self._update_auto_counts()
-            self._auto_leg = "server_flash_pause"
-            self.status_var.set(
-                f"LAYER={layer} PASS={pass_no} 已急停，达到闪喷间隔，正在维护闪喷")
-            self._append_log(
-                f"[自动] 闪喷计数达到配置间隔 {self._flash_interval}，"
-                "闪喷计数清零并执行维护闪喷\n")
-            self._flash_pause()
-            return True
-        self._start_server_stop_wait()
-        return True
-
-    def _remove_matching_pass_zero(self):
-        """自动 UV 模式下消费当前 PASS 的 ZERO 事件但不发送急停。"""
-        for _, queued_event in list(self.event_queue):
-            match = PASS_REMAINING_ZERO_PATTERN.fullmatch(queued_event)
-            if match and int(match.group(1)) == self._active_layer and int(match.group(2)) == self._pass_current:
-                self._remove_event(queued_event)
-                return
-
     def _start_server_stop_wait(self):
         """进入服务端 PASS 到位后的配置等待。"""
         if not (self._auto_active and self._auto_mode == "server"):
@@ -2479,7 +2464,7 @@ class MainWindow(tk.Tk):
             PASS_STOP_WAIT_MS, self._resume_after_pass_stop)
 
     def _resume_after_pass_stop(self):
-        """每次 PASS 急停后等待配置时长，再完成当前 PASS。"""
+        """PASS 到达 X 终点并等待配置时长后，继续当前 PASS 流程。"""
         self._server_stop_after = None
         if not (self._auto_active and self._auto_mode == "server"
                 and self._auto_leg == "wait_after_pass_stop"):
@@ -2641,10 +2626,6 @@ class MainWindow(tk.Tk):
             self._set_x_speed(X_SPEED_RETURN)
             self.sender.send_command(f"X={fmt_pos(X_HOME)}")
             self._wait_target("X", X_HOME)
-            return True
-        if self._auto_leg == "wait_pass_zero":
-            # 等待 PASS_REMAINING_ZERO 事件；事件处理器会触发后续流程。
-            self._stop_x_on_pass_remaining_zero()
             return True
         if self._auto_leg == "ystep":
             # Y 步进完成 -> 开始下一次内循环，向终点运动
@@ -2851,7 +2832,7 @@ class MainWindow(tk.Tk):
         def update():
             current_connected = self.sender.connected
             self.status_var.set(msg)
-            self.connect_btn.config(text="断开" if current_connected else "连接")
+            self._set_connection_color(self.connect_btn, current_connected)
             self._append_log(f"[状态] {msg}\n")
             if (self._encoder_active() and not self._reset_ready()):
                 self._abort_encoder_reset("PLC 连接断开/切换")
@@ -2919,6 +2900,10 @@ class MainWindow(tk.Tk):
 
     def _on_close(self):
         self._abort_encoder_reset("关闭窗口")
+        if self._timed_flash_after is not None:
+            self._stop_timed_flash()
+        else:
+            self._cancel_timed_flash()
         self._closing = True
         self._set_press_ink_repeat(False)
         self._stop_http_api()
