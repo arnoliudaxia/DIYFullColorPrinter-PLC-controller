@@ -7,7 +7,7 @@
 min = -10.0
 max = 230.0
 
-[axis_limits.Y]
+[axis_limits.Y] # TODO 测试极限
 min = -5.0
 max = 120.0
 
@@ -27,14 +27,14 @@ y_home = 50.0 # prehome 阶段 X 到位后，Y 移动到的起始位置（mm）
 # X 轴速度：去程为起始位置到终点，来程为终点返回起始位置
 # 代码只要求 >= 1，上限由设备约束
 x_speed_outbound = 100
-x_speed_return = 100
+x_speed_return = 100 # TODO 之后增大
 # 自动 UV 灯开启时机的 X 轴水平偏移 (mm)
 uv_offset = 100.0
 # PASS 到达 X 终点后、返回起始位置前的等待时间 (秒)
-pass_stop_wait_seconds = 0.1
+pass_stop_wait_seconds = 0.01 # TODO 可能这个可以删除
 # 自动流程中发送 Y 运动指令后的到位超时时间 (ms)。
 # 超时未到位会自动重新发送 Y 指令（0 表示关闭重发）。
-y_timeout_ms = 0
+y_timeout_ms = 0 # TODO 是否不需要
 
 # HTTP 进度查询 API：GET /progress 返回打印进度与 PASS 进度的 JSON
 # 修改后重新启动程序生效
