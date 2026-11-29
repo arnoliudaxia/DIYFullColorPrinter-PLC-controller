@@ -1121,7 +1121,7 @@ class MainWindow(tk.Tk):
         quick_z.grid(row=7, column=0, columnspan=7, sticky="w", pady=2)
         ttk.Label(quick_z, text="Z 轴预设:").pack(side="left", padx=4)
         for text, target in [(f"打印高度 ({fmt_pos(PRINT_Z)})", PRINT_Z),
-                             ("调试高度 (-10)", -10),
+                             ("A4纸(123.5)", 123.5),
                              (f"压墨高度 ({fmt_pos(PRESS_INK_Z_PRESET)})",
                               PRESS_INK_Z_PRESET)]:
             b = ttk.Button(quick_z, text=text, width=14,

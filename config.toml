@@ -20,20 +20,21 @@ max = 124.0
 [auto_cycle]
 x_home = -5.0
 x_zero = 0.0
-# prehome 阶段 X 到位后，Y 移动到的起始位置（mm）
-y_home = 50.0
 x_end = 200.0 # X 轴去程终点（mm），与自动 UV 无关
+y_home = 50.0 # prehome 阶段 X 到位后，Y 移动到的起始位置（mm）
+
+
 # X 轴速度：去程为起始位置到终点，来程为终点返回起始位置
 # 代码只要求 >= 1，上限由设备约束
 x_speed_outbound = 100
 x_speed_return = 100
-# 自动 UV 灯开启的 X 轴水平偏移 (mm)
+# 自动 UV 灯开启时机的 X 轴水平偏移 (mm)
 uv_offset = 100.0
 # PASS 到达 X 终点后、返回起始位置前的等待时间 (秒)
-pass_stop_wait_seconds = 0.3
+pass_stop_wait_seconds = 0.1
 # 自动流程中发送 Y 运动指令后的到位超时时间 (ms)。
 # 超时未到位会自动重新发送 Y 指令（0 表示关闭重发）。
-y_timeout_ms = 10000
+y_timeout_ms = 0
 
 # HTTP 进度查询 API：GET /progress 返回打印进度与 PASS 进度的 JSON
 # 修改后重新启动程序生效
@@ -49,7 +50,7 @@ steps = [1, 5, 10, 50]
 # 触发阈值由 layers 直接决定
 [z_step]
 layers = 10
-step = 0.1
+step = 0.12
 
 # 闪喷：interval 为累计多少次 X 到达终点后执行一次维护闪喷（仅在此处设置）
 # 维护闪喷与「闪喷 2 秒」按钮共用固定 2 秒的流程
@@ -60,11 +61,9 @@ interval = 50
 x_offset=5
 wait_timeout_ms = 5000
 
-# 压墨：durations 为手动与循环压墨共用的时长选项 (s)
-# press_z 为 Z 轴「压墨高度」预设 (mm)
 [press_ink]
-durations = [2, 5, 10]
-press_z = 70.0
+durations = [5, 10] # 压墨时长配置 (s)
+press_z = 70.0 # press_z 为 Z 轴「压墨高度」预设 (mm)
 
 # Z 轴预设按钮高度 (mm)
 # print_z: "打印高度"预设按钮移动到的位置；应不超过 axis_limits.Z 的 max
