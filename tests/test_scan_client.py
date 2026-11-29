@@ -542,6 +542,7 @@ class ScanCallbackTests(unittest.TestCase):
         return types.SimpleNamespace(
             scan=types.SimpleNamespace(connected=connected, ready=ready),
             _timed_flash_channel=None, _maintenance_pending=set(),
+            _pass_preview=None, _pass_preview_applied=None,
             scan_btn=mock.Mock(),
             _set_connection_color=self.callbacks["_set_connection_color"].__func__,
             _append_log=mock.Mock(), _set_press_ink_repeat=mock.Mock(),

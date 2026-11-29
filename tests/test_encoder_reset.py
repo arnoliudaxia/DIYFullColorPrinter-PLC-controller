@@ -22,7 +22,9 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           EncoderResetWorkflow=EncoderResetWorkflow, X_ZERO=0, X_HOME=-5, Y_HOME=0,
           fmt_pos=lambda value: f"{value:g}",
           SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH",
-          FLASH_WAIT_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000)
+          FLASH_WAIT_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000,
+          Y_TIMEOUT_MS=0, X_END=200,
+          X_SPEED_OUTBOUND=100, X_SPEED_RETURN=100)
 for node in TREE.body:
     if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id.endswith("PATTERN")
@@ -698,6 +700,7 @@ class IntegrationTests(unittest.TestCase):
                         _reset_channel_guard=None, _scan_event_channel=None,
                         _maintenance_pending=set(), _pending={}, _retry_timers={},
                         _auto_active=False, flash_on=False, _press_ink_repeat_enabled=False,
+                        _pass_preview=None, _pass_preview_applied=None, _preview_y_guard=None,
                         _timed_flash_channel=None, _timed_flash_after=None,
                         _timed_flash_reply_after=None, _timed_flash_done=None,
                         _timed_flash_stopping=False, _server_stop_after=None,
@@ -1044,6 +1047,85 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(("PLC", "q") in self.events, target == "mfc")
                 if target == "plc":
                     self.assertIn(("MFC", "ENCODER_RESET_CANCEL TOKEN=7"), self.events)
+
+    def prepare_pass_preview(self, *, auto_uv=False):
+        w = self.w
+        w._auto_active, w._auto_mode, w._auto_leg = True, "server", "end"
+        w._active_layer, w._pass_current, w._pass_total = 2, 3, 6
+        w.positions.update(X=200.0, Y=10.0)
+        w.auto_uv_var.get = lambda: auto_uv
+        w.uv_on = auto_uv
+        w._uv_dist = 100.0
+        w._set_uv = mock.Mock()
+        w._enqueue_event.side_effect = lambda event: w.event_queue.append((0, event))
+        w._remove_event.side_effect = lambda event: setattr(
+            w, "event_queue", [(ts, ev) for ts, ev in w.event_queue if ev != event])
+
+    def queued_plc_commands(self):
+        return [command[0] for command in self.w.sender.commands]
+
+    def test_preview_moves_y_only_on_return_and_waits_for_xy_and_ready(self):
+        self.prepare_pass_preview(auto_uv=True)
+        preview = "EVENT PASS_PREVIEW LAYER=2 FROM=3 NEXT=4 TOTAL=6 STEP=-1255"
+        self.response(preview)
+        self.assertFalse(self.w.sender.commands)
+        self.w._finish_server_pass()
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=8.74"])
+        self.response(preview)  # duplicate must not move Y again
+        self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=-1255 EMPTY=0")
+        self.w.positions['X'] = -5.0
+        self.w._check_arrival()
+        self.assertEqual(self.w._pending, {"Y": 8.74})
+        self.assertNotIn("X=200", self.queued_plc_commands())
+        self.w.positions['Y'] = 8.74
+        self.w._check_arrival()
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=8.74", "V=100", "X=200"])
+
+    def test_preview_does_not_consume_next_pass_until_ready_and_skips_intervening_empty(self):
+        self.prepare_pass_preview()
+        self.w._finish_server_pass()
+        self.response("EVENT PASS_PREVIEW LAYER=2 FROM=3 NEXT=5 TOTAL=6 STEP=2000")
+        self.w.positions.update(X=-5.0, Y=12.0)
+        self.w._check_arrival()
+        self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=0 EMPTY=1")
+        self.assertNotIn("X=200", self.queued_plc_commands())
+        self.response("EVENT PASS_READY CURRENT=5 TOTAL=6 STEP=2000 EMPTY=0")
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=12.00", "V=100", "X=200"])
+
+    def test_missing_preview_retains_serial_y(self):
+        self.prepare_pass_preview()
+        self.w._finish_server_pass()
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5"])
+        self.w.positions['X'] = -5.0
+        self.w._check_arrival()
+        self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=2000 EMPTY=0")
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y+2.00"])
+
+    def test_preview_connection_loss_revokes_y_and_stops_return(self):
+        self.prepare_pass_preview()
+        self.w._auto_abort = mock.Mock()
+        channel = self.w.scan.sock
+        self.response("EVENT PASS_PREVIEW LAYER=2 FROM=3 NEXT=4 TOTAL=6 STEP=2000")
+        self.w._finish_server_pass()
+        guard = self.w._preview_y_guard
+        self.assertTrue(guard.is_set())
+        self.w.scan.connected = False
+        self.w.scan.sock = None
+        self.w._on_scan_state(False, "lost", channel)
+        self.assertFalse(guard.is_set())
+        self.assertEqual(self.events, [("PLC", "q")])
+        self.w._auto_abort.assert_called_once()
+
+    def test_preview_mismatch_aborts_before_new_x_departure(self):
+        self.prepare_pass_preview()
+        self.w._auto_abort = mock.Mock()
+        self.response("EVENT PASS_PREVIEW LAYER=2 FROM=3 NEXT=4 TOTAL=6 STEP=2000")
+        self.w._finish_server_pass()
+        self.w.positions.update(X=-5.0, Y=12.0)
+        self.w._check_arrival()
+        self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=2100 EMPTY=0")
+        self.w._auto_abort.assert_called_once()
+        self.assertNotIn("X=200", self.queued_plc_commands())
 
     def test_server_pass_uses_same_x_end_with_or_without_auto_uv(self):
         self.w._auto_mode = "server"

@@ -58,6 +58,9 @@ LAYER_START_PATTERN = re.compile(r"EVENT LAYER_START LAYER=(\d+)")
 PASS_READY_PATTERN = re.compile(
     # STEP 由扫描服务器以微米表示，可能带小数（例如 -8.975）。
     r"EVENT PASS_READY CURRENT=(\d+) TOTAL=(\d+) STEP=([+-]?\d+(?:\.\d+)?) EMPTY=(\d+)")
+PASS_PREVIEW_PATTERN = re.compile(
+    r"EVENT PASS_PREVIEW LAYER=(\d+) FROM=(\d+) NEXT=(\d+) TOTAL=(\d+) STEP=([+-]?\d+)")
+PASS_ARM_FAILED_PATTERN = re.compile(r"EVENT PASS_ARM_FAILED LAYER=(\d+) CURRENT=(\d+)")
 
 # ---------- 配置文件 ----------
 
@@ -925,6 +928,8 @@ class MainWindow(tk.Tk):
         # 已从事件队列正式消费、当前正在执行 PASS 的层号。
         # 与 _job_current_layer 分开，后者可能被提前到达的 LAYER_START 更新。
         self._active_layer = 0
+        self._pass_preview = self._pass_preview_applied = None
+        self._preview_y_guard = None
         self._layer_listening = False
         self._pass_current = 0
         self._pass_total = 0
@@ -1328,6 +1333,10 @@ class MainWindow(tk.Tk):
                 # 晚到的旧 False 不得抹掉已消费的新 True。
             # 展示取实时网络状态；打印事件归属则取上述主线程有序会话。
             current_connected = self.scan.connected
+            if self._pass_preview_applied is not None and self.scan.sock is not self._pass_preview_applied[0]:
+                self._abort_pass_preview("MFC 连接切换，无法确认已预移的 PASS")
+            elif self._pass_preview is not None and self.scan.sock is not self._pass_preview[0]:
+                self._pass_preview = None
             if (getattr(self, "_reset_workflow", None) is not None
                     and self._encoder_active() and not self._reset_ready()):
                 self._abort_encoder_reset("MFC 连接断开/切换")
@@ -1541,6 +1550,14 @@ class MainWindow(tk.Tk):
                 else:
                     self._abort_encoder_reset("预约后/非 START_JOB 打印事件冲突，拒绝执行")
                     return
+            preview = PASS_PREVIEW_PATTERN.fullmatch(line.strip())
+            if preview:
+                self._receive_pass_preview(channel, *(int(value) for value in preview.groups()))
+                return
+            if PASS_ARM_FAILED_PATTERN.fullmatch(line.strip()):
+                if self._auto_active and self._auto_mode == "server":
+                    self._abort_pass_preview("MFC 无法启动喷印，自动任务中止")
+                return
             if line.strip().startswith("EVENT "):
                 # 服务器主动事件：压入事件队列并显示
                 self._enqueue_event(line.strip())
@@ -1561,6 +1578,9 @@ class MainWindow(tk.Tk):
                     self._append_log(
                         "[自动] 当前没有服务器打印任务，忽略打印完成事件\n")
                     return
+                if self._pass_preview_applied is not None:
+                    self._abort_pass_preview("任务结束前，已预移的 Y 未收到匹配的 PASS_READY")
+                    return
                 self._remove_event(line.strip())
                 self._complete_server_job()
                 return
@@ -1569,6 +1589,10 @@ class MainWindow(tk.Tk):
                 layer = int(m.group(1))
                 self._append_log(f"[图层] LAYER_START LAYER={layer}\n")
                 if (self._auto_active and self._auto_mode == "server"):
+                    if self._pass_preview_applied is not None:
+                        self._abort_pass_preview("切换图层前，已预移的 Y 未收到匹配的 PASS_READY")
+                        return
+                    self._pass_preview = None
                     # 新层事件优先级最高：丢弃上一层残留的 PASS_READY，
                     # 立即切换到当前层定位流程。
                     self._pending.clear()
@@ -1871,7 +1895,12 @@ class MainWindow(tk.Tk):
             self._append_log(
                 f"[自动] {axis} 轴 {timeout_ms} ms 内未到位，"
                 f"重新发送指令 {cmd}\n")
-            self.sender.send_command(cmd)
+            if axis == "Y" and self._preview_y_guard is not None:
+                if not self.sender.send_command(cmd, safety=self._preview_y_guard):
+                    self._abort_pass_preview("预移 Y 重发失败，PLC 连接已失效")
+                    return
+            else:
+                self.sender.send_command(cmd)
             self._schedule_axis_retry(axis, target, timeout_ms)
 
         self._retry_timers[axis] = self.after(timeout_ms, _on_timeout)
@@ -1963,6 +1992,7 @@ class MainWindow(tk.Tk):
     def _reset_workflow_pause(self):
         """停止、完成或断开时清除暂停状态。"""
         self._workflow_paused = False
+        self._clear_pass_preview()
         self.pause_btn.config(text="暂停")
 
     def _toggle_workflow_pause(self):
@@ -1984,6 +2014,7 @@ class MainWindow(tk.Tk):
         """按保留的流程段恢复；尚未完成的当前动作不作重复推进。"""
         if not self._auto_active or self._workflow_paused:
             return
+        self._apply_pass_preview()
         if (self._pending or self._timed_flash_done is not None
                 or self._server_stop_after is not None):
             return
@@ -2027,6 +2058,10 @@ class MainWindow(tk.Tk):
             if not before_reservation:
                 return
         # 每次 START_JOB 都视为新任务，清空上一任务的队列、目标和定时器。
+        if self._pass_preview_applied is not None:
+            self._abort_pass_preview("新任务到达时，上一任务已预移的 Y 尚未确认")
+            return
+        self._pass_preview = None
         self._pending.clear()
         self._cancel_all_axis_retries()
         self._cancel_flash_pause()
@@ -2341,6 +2376,68 @@ class MainWindow(tk.Tk):
         self.sender.send_command(f"X={fmt_pos(X_END)}")
         self._wait_target("X", X_END)
 
+    def _receive_pass_preview(self, channel, layer, previous, upcoming, total, step):
+        if not (channel is not None and channel is self.scan.sock
+                and self._auto_active and self._auto_mode == "server"
+                and self._active_layer == layer and self._pass_current == previous
+                and self._pass_total == total and 1 <= previous < upcoming <= total
+                and -(2**31) <= step < 2**31
+                and self._auto_leg in ("end", "server_flash_offset", "server_flash_pause",
+                                      "wait_after_pass_stop", "pass_return_home")
+                and self._pass_preview_applied is None):
+            return
+        preview = (channel, layer, previous, upcoming, total, step)
+        if self._pass_preview is not None and self._pass_preview != preview:
+            self._pass_preview = None  # 两条不一致的预告不驱动运动。
+            return
+        self._pass_preview = preview
+        self._apply_pass_preview()
+
+    def _apply_pass_preview(self):
+        preview = self._pass_preview
+        if (preview is None or self._auto_leg != "pass_return_home"
+                or "X" not in self._pending or "Y" in self._pending
+                or self._workflow_paused):
+            return
+        channel, layer, previous, upcoming, total, step = preview
+        self._pass_preview = None
+        if (channel is not self.scan.sock or (layer, previous, total) !=
+                (self._active_layer, self._pass_current, self._pass_total)):
+            return
+        delta = self._pass_step_mm(step)
+        target = float(f"{self.positions['Y'] + delta:.2f}")
+        # 小步进不能用现有到位容差可靠追踪，沿用串行流程。
+        if (abs(delta) <= POS_TOLERANCE or abs(self.positions['Y'] - target) <= POS_TOLERANCE
+                or not AXIS_LIMITS["Y"][0] <= target <= AXIS_LIMITS["Y"][1]):
+            return
+        guard = threading.Event()
+        guard.set()
+        if not self.sender.send_command(f"Y={target:.2f}", safety=guard):
+            self._abort_pass_preview("无法发送预移 Y 命令，检查 PLC 连接")
+            return
+        self._preview_y_guard = guard
+        self._pass_preview_applied = preview
+        self._append_log(f"[自动] X 回程，同时预移 PASS {upcoming}/{total} 的 Y 至 {target:.2f} mm\n")
+        self._wait_target("Y", target, retry_timeout_ms=Y_TIMEOUT_MS)
+
+    def _clear_pass_preview(self):
+        if self._preview_y_guard is not None:
+            self.sender.revoke_guard(self._preview_y_guard)
+            self._preview_y_guard = None
+        self._pass_preview = self._pass_preview_applied = None
+
+    def _abort_pass_preview(self, reason):
+        self._clear_pass_preview()
+        if self._pending:
+            self.sender.send_urgent(CMD_ESTOP)
+        self._auto_abort(reason)
+
+    @staticmethod
+    def _pass_step_mm(step):
+        # STEP 是 μm，按 0.01 mm 四舍五入（远离 0）。
+        magnitude = ((abs(step) + 5) // 10) / 100.0
+        return -magnitude if step < 0 else magnitude
+
     def _try_start_pass(self, received_event=None, current=None, total=None,
                         step=None, empty=None):
         """wait_pass_ready 时消费一条合法 PASS_READY，并执行当前 PASS 的 X 运动。"""
@@ -2351,8 +2448,7 @@ class MainWindow(tk.Tk):
             return
         event = received_event
         if event is None:
-            # 等待期间服务器可能已经推进了多个 PASS。使用最新事件与服务端
-            # 当前状态对齐，避免回放旧 PASS 后令 ZERO 的 PASS 号永远错位。
+            # 等待期间服务端可能已连续跳过多个空 PASS，优先使用最新事件。
             for _, queued_event in reversed(self.event_queue):
                 match = PASS_READY_PATTERN.fullmatch(queued_event)
                 if match:
@@ -2364,6 +2460,18 @@ class MainWindow(tk.Tk):
         if (event is None or current is None or total is None
                 or total < 1 or not 1 <= current <= total):
             return
+        preview_applied = self._pass_preview_applied
+        if preview_applied is not None:
+            channel, layer, previous, upcoming, expected_total, expected_step = preview_applied
+            same_context = (channel is self.scan.sock and layer == self._active_layer
+                            and total == expected_total)
+            if same_context and empty == 1 and previous < current < upcoming:
+                self._remove_event(event)
+                return  # 空 PASS 不移动；保留预移结果给后续非空 PASS。
+            if not (same_context and current == upcoming and empty == 0 and step == expected_step):
+                self._abort_pass_preview("PASS_READY 与已执行的 Y 预移不一致")
+                return
+        self._clear_pass_preview()
         queued_pass_events = [
             queued_event for _, queued_event in self.event_queue
             if PASS_READY_PATTERN.fullmatch(queued_event)
@@ -2387,12 +2495,11 @@ class MainWindow(tk.Tk):
                 f"[自动] PASS {current}/{total} EMPTY=1，跳过 Y/X 运动\n")
             self._finish_server_pass()
             return
-        # STEP 单位为 μm；设备 Y 相对移动指令只接受两位小数。
-        # 10 μm = 0.01 mm，使用整数运算实现精确的四舍五入（远离 0）。
-        step_hundredths = (abs(step) + 5) // 10
-        step_mm = step_hundredths / 100.0
-        if step < 0:
-            step_mm = -step_mm
+        if preview_applied is not None:
+            self._append_log("[自动] 已确认预移 PASS，X/Y 均到位，开始 X 去程\n")
+            self._begin_x_end_motion()
+            return
+        step_mm = self._pass_step_mm(step)
         if step_mm == 0:
             self._append_log(
                 f"[自动] PASS STEP={step} μm，四舍五入为 0.00 mm，跳过 Y 移动\n")
@@ -2427,6 +2534,7 @@ class MainWindow(tk.Tk):
         self._set_x_speed(X_SPEED_RETURN)
         self.sender.send_command(f"X={fmt_pos(X_HOME)}")
         self._wait_target("X", X_HOME)
+        self._apply_pass_preview()
         self._auto_uv_update()
 
     def _start_server_stop_wait(self):
@@ -2557,6 +2665,8 @@ class MainWindow(tk.Tk):
             self._begin_x_end_motion()
             return True
         if self._auto_leg == "pass_return_home":
+            if self._pending:
+                return True  # X 回程和预移 Y 都到位才能消费下一 PASS。
             # 每个 PASS 都先回 X_HOME；到位后才判断是否进入下一 PASS。
             if self._pass_total > 0 and self._pass_current < self._pass_total:
                 self._auto_leg = "wait_pass_ready"
@@ -2740,6 +2850,7 @@ class MainWindow(tk.Tk):
         """强制停止打印：发送 q，清空服务器任务状态并解锁所有轴。"""
         self._abort_encoder_reset("用户停止/急停")
         self._maintenance_pending.clear()
+        self._clear_pass_preview()
         self.sender.send_urgent(CMD_ESTOP)
         self._auto_active = False
         self._auto_mode = None
