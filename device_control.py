@@ -71,7 +71,6 @@ _DEFAULT_AXIS_LIMITS = {
 _DEFAULT_X_HOME = 0.0
 _DEFAULT_X_ZERO = 1.0
 _DEFAULT_X_END = 220.0
-_DEFAULT_X_END_WITH_UV = 220.0
 _DEFAULT_UV_OFFSET = 120.0
 _DEFAULT_Y_HOME = 0.0
 _DEFAULT_X_SPEED_OUTBOUND = 60
@@ -116,14 +115,13 @@ def _load_axis_limits(cfg: dict) -> dict:
 
 
 def _load_cycle_endpoints(cfg: dict):
-    home, end, end_with_uv = _DEFAULT_X_HOME, _DEFAULT_X_END, _DEFAULT_X_END_WITH_UV
+    home, end = _DEFAULT_X_HOME, _DEFAULT_X_END
     try:
         home = float(cfg["auto_cycle"]["x_home"])
         end = float(cfg["auto_cycle"]["x_end"])
-        end_with_uv = float(cfg["auto_cycle"].get("x_end_withuv", end_with_uv))
     except (KeyError, TypeError, ValueError):
         pass
-    return home, end, end_with_uv
+    return home, end
 
 
 def _load_uv_offset(cfg: dict) -> float:
@@ -256,13 +254,13 @@ def _load_z_step(cfg: dict):
     return layers, step
 
 
-_DEFAULT_FLASH_PAUSE_MS = 2000
+TIMED_FLASH_MS = 2000
 _DEFAULT_FLASH_X_OFFSET = 0.0
 _DEFAULT_FLASH_WAIT_TIMEOUT_MS = 2000
 
 
 def _load_flash_interval(cfg: dict) -> int:
-    """维护闪喷间隔，单位为累计 X 循环/急停次数。"""
+    """维护闪喷间隔，单位为累计 X 到达终点次数。"""
     interval = DEFAULT_FLASH_INTERVAL
     try:
         raw_interval = cfg["flash"]["interval"]
@@ -274,17 +272,6 @@ def _load_flash_interval(cfg: dict) -> int:
     except (KeyError, TypeError, ValueError):
         interval = DEFAULT_FLASH_INTERVAL
     return interval
-
-
-def _load_flash_pause(cfg: dict) -> int:
-    ms = _DEFAULT_FLASH_PAUSE_MS
-    try:
-        ms = int(float(cfg["flash"]["pause_ms"]))
-        if ms < 0:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        pass
-    return ms
 
 
 def _load_flash_x_offset(cfg: dict) -> float:
@@ -300,7 +287,7 @@ def _load_flash_x_offset(cfg: dict) -> float:
 
 
 def _load_flash_wait_timeout(cfg: dict) -> int:
-    """维护闪喷结束命令发出后的等待回送超时时间（ms）。 """
+    """定时闪喷开、关命令各自等待 MFC 确认的超时时间（ms）。"""
     ms = _DEFAULT_FLASH_WAIT_TIMEOUT_MS
     try:
         ms = int(float(cfg["flash"]["wait_timeout_ms"]))
@@ -373,7 +360,7 @@ SCAN_SERVER_HOST, SCAN_SERVER_PORT = _load_server_endpoint(_CONFIG, "printer_ser
 SCAN_LISTEN_HOST, SCAN_LISTEN_PORT = _load_server_endpoint(
     _CONFIG, "printer_listener", SCAN_LISTENER_HOST, SCAN_LISTENER_PORT)
 AXIS_LIMITS = _load_axis_limits(_CONFIG)
-X_HOME, X_END, X_END_WITH_UV = _load_cycle_endpoints(_CONFIG)
+X_HOME, X_END = _load_cycle_endpoints(_CONFIG)
 UV_OFFSET_DEFAULT = _load_uv_offset(_CONFIG)
 Y_HOME = _load_y_home(_CONFIG)
 Y_TIMEOUT_MS = _load_y_timeout_ms(_CONFIG)
@@ -385,7 +372,6 @@ PASS_STOP_WAIT_MS = int(round(PASS_STOP_WAIT_SECONDS * 1000))
 JOG_STEPS = _load_jog_steps(_CONFIG)
 X_CYCLE_COUNT_LIMIT, X_CYCLE_Z_STEP = _load_z_step(_CONFIG)
 FLASH_INTERVAL_DEFAULT = _load_flash_interval(_CONFIG)
-FLASH_PAUSE_MS = _load_flash_pause(_CONFIG)
 FLASH_X_OFFSET = _load_flash_x_offset(_CONFIG)
 FLASH_WAIT_TIMEOUT_MS = _load_flash_wait_timeout(_CONFIG)
 PRESS_INK_Z_PRESET = _load_press_ink(_CONFIG)
@@ -910,6 +896,9 @@ class MainWindow(tk.Tk):
         self.flash_on = False  # 闪喷状态，以服务器回送的 AFTER 为准
         self._timed_flash_channel = None
         self._timed_flash_after = None
+        self._timed_flash_reply_after = None
+        self._timed_flash_done = None
+        self._timed_flash_stopping = False
         # 手动压墨循环：成功发送一次压墨命令后，在 2 倍压墨时长后再次发送
         self._press_ink_repeat_enabled = False
         self._press_ink_repeat_after = None
@@ -947,9 +936,6 @@ class MainWindow(tk.Tk):
         self._flash_count = 0      # X 到达终点累计次数
         self._flash_interval = FLASH_INTERVAL_DEFAULT
         self._flash_pausing = False   # 是否处于闪喷暂停中
-        self._flash_after = None      # 闪喷恢复定时器 id
-        self._flash_wait_off = False  # 是否正在等待结束闪喷回送
-        self._flash_wait_after = None # 结束闪喷回送超时定时器 id
         self._server_stop_after = None  # PASS 到达 X 终点后的等待定时器
         self._auto_eta = 0.0          # 本次自动循环预计完成时间 (s)
         self.eta_var = tk.StringVar(value="")  # 预计完成时间显示
@@ -1350,9 +1336,7 @@ class MainWindow(tk.Tk):
                 self._maintenance_pending.discard("FLASH")
             if (self._timed_flash_channel is not None and
                     (not current_connected or self.scan.sock is not self._timed_flash_channel)):
-                self._cancel_timed_flash()
-                self._maintenance_pending.discard("FLASH")
-                self._append_log("[闪喷] 2 秒闪喷连接中断，无法确认关闭，请检查 MFC 闪喷状态\n")
+                self._finish_timed_flash(False, "连接中断，无法确认闪喷已关闭，请检查 MFC 状态")
             self._append_log(f"[扫描] {msg}\n")
             if not current_connected and (self._press_ink_repeat_enabled
                                   or self._press_ink_repeat_after is not None):
@@ -1372,31 +1356,56 @@ class MainWindow(tk.Tk):
             return
         self._send_flash()
 
-    def _start_timed_flash(self):
-        if (self._encoder_active() or self._auto_active or self.flash_on
+    def _start_timed_flash(self, on_done=None):
+        """手动按钮和打印维护共用：确认开启、闪喷 2 秒、确认关闭。"""
+        if (self._encoder_active() or (self._auto_active and on_done is None) or self.flash_on
                 or self._timed_flash_channel is not None or "FLASH" in self._maintenance_pending):
-            return
+            return False
         channel = self.scan.sock
         if channel is None:
-            messagebox.showwarning("提示", "扫描服务器未连接")
-            return
-        if self._send_flash(channel):
-            self._timed_flash_channel = channel
+            if on_done is None:
+                messagebox.showwarning("提示", "扫描服务器未连接")
+            return False
+        if not self._send_flash(channel):
+            return False
+        self._timed_flash_channel = channel
+        self._timed_flash_done = on_done
+        self._wait_timed_flash_reply()
+        return True
 
-    def _cancel_timed_flash(self):
-        if self._timed_flash_after is not None:
-            self.after_cancel(self._timed_flash_after)
-            self._timed_flash_after = None
+    def _wait_timed_flash_reply(self):
+        self._timed_flash_reply_after = self.after(
+            FLASH_WAIT_TIMEOUT_MS,
+            lambda: self._finish_timed_flash(False, "MFC 闪喷确认超时，请检查 MFC 状态"))
+
+    def _clear_timed_flash_timer(self, attr):
+        timer = getattr(self, attr)
+        if timer is not None:
+            self.after_cancel(timer)
+            setattr(self, attr, None)
+
+    def _finish_timed_flash(self, success, reason=""):
+        self._clear_timed_flash_timer("_timed_flash_after")
+        self._clear_timed_flash_timer("_timed_flash_reply_after")
         self._timed_flash_channel = None
+        self._timed_flash_stopping = False
+        self._maintenance_pending.discard("FLASH")
+        on_done, self._timed_flash_done = self._timed_flash_done, None
+        if reason:
+            self._append_log(f"[闪喷] {reason}\n")
+        if on_done is not None:
+            on_done(success, reason)
 
     def _stop_timed_flash(self):
+        self._clear_timed_flash_timer("_timed_flash_after")
         channel = self._timed_flash_channel
-        if self._timed_flash_after is not None:
-            self.after_cancel(self._timed_flash_after)
-            self._timed_flash_after = None
-        if channel is not None and self.flash_on and not self._send_flash(channel):
-            self._cancel_timed_flash()
-            self._append_log("[闪喷] 自动关闭发送失败，请检查 MFC 闪喷状态\n")
+        if channel is None:
+            return
+        if self.flash_on and self._send_flash(channel):
+            self._timed_flash_stopping = True
+            self._wait_timed_flash_reply()
+        else:
+            self._finish_timed_flash(False, "自动关闭发送失败，请检查 MFC 闪喷状态")
 
     def _send_flash(self, channel=None):
         """FLASH 是切换命令；指定通道时绝不向重连后的 socket 发送。"""
@@ -1608,8 +1617,8 @@ class MainWindow(tk.Tk):
                 return
             if line.startswith("ERR FLASH "):
                 self._maintenance_pending.discard("FLASH")
-                if self._timed_flash_channel is not None:
-                    self._cancel_timed_flash()
+                if self._timed_flash_channel is not None and channel is self._timed_flash_channel:
+                    self._finish_timed_flash(False, "MFC 拒绝闪喷命令，请检查 MFC 状态")
                 return
             m = FLASH_RESPONSE_PATTERN.fullmatch(line.strip())
             if m:
@@ -1617,20 +1626,16 @@ class MainWindow(tk.Tk):
                 before, after = m.group(1), m.group(2)
                 self.flash_on = after == "ON"
                 self.flash_btn.config(text=f"持续闪喷: {'开' if self.flash_on else '关'}")
-                if self._timed_flash_channel is not None and channel is self._timed_flash_channel:
-                    if self.flash_on and before == "OFF" and self._timed_flash_after is None:
-                        self._timed_flash_after = self.after(2000, self._stop_timed_flash)
-                    elif not self.flash_on:
-                        self._cancel_timed_flash()
                 self._append_log(f"[闪喷] 状态: {before} -> {after}\n")
-                if self._flash_wait_off and not self.flash_on:
-                    # 结束闪喷已确认关闭，继续移动 X
-                    if self._flash_wait_after is not None:
-                        self.after_cancel(self._flash_wait_after)
-                        self._flash_wait_after = None
-                    self._flash_wait_off = False
-                    self._append_log("[自动] 闪喷已结束，继续自动循环\n")
-                    self._proceed_after_flash()
+                if self._timed_flash_channel is not None and channel is self._timed_flash_channel:
+                    if self._timed_flash_stopping and after == "OFF":
+                        self._finish_timed_flash(True)
+                    elif (not self._timed_flash_stopping and before == "OFF"
+                          and after == "ON" and self._timed_flash_after is None):
+                        self._clear_timed_flash_timer("_timed_flash_reply_after")
+                        self._timed_flash_after = self.after(TIMED_FLASH_MS, self._stop_timed_flash)
+                    elif after == "OFF":
+                        self._finish_timed_flash(False, "MFC 未确认开启定时闪喷")
             elif FLASH_ACCEPTED in line:
                 self._append_log(f"[闪喷] 已接受: {FLASH_ACCEPTED}\n")
             elif line.startswith("未知命令"):
@@ -1682,8 +1687,7 @@ class MainWindow(tk.Tk):
         if (self._encoder_active() or self._auto_active or self._pending
                 or self._maintenance_pending or self.flash_on
                 or self._press_ink_repeat_enabled or self._press_ink_repeat_after is not None
-                or self._flash_pausing or self._flash_wait_off
-                or self._flash_after is not None or self._flash_wait_after is not None
+                or self._flash_pausing or self._timed_flash_channel is not None
                 or self._server_stop_after is not None or not self.sender.idle):
             self._append_log("[重置编码] 拒绝：打印/运动/维护任务正忙\n")
             return
@@ -1980,8 +1984,7 @@ class MainWindow(tk.Tk):
         """按保留的流程段恢复；尚未完成的当前动作不作重复推进。"""
         if not self._auto_active or self._workflow_paused:
             return
-        if (self._pending or self._flash_after is not None
-                or self._flash_wait_after is not None
+        if (self._pending or self._timed_flash_done is not None
                 or self._server_stop_after is not None):
             return
         leg = self._auto_leg
@@ -1996,11 +1999,8 @@ class MainWindow(tk.Tk):
             self._try_start_pass()
         elif leg == "wait_after_pass_stop":
             self._resume_after_pass_stop()
-        elif leg == "server_flash_pause":
-            if self._flash_pausing:
-                self._flash_resume()
-            elif not self._flash_wait_off:
-                self._proceed_after_flash()
+        elif self._flash_pausing or leg == "server_flash_pause":
+            self._proceed_after_flash()
         else:
             self._auto_advance()
 
@@ -2128,11 +2128,11 @@ class MainWindow(tk.Tk):
             return
         try:
             uv_dist = float(self.uv_dist_var.get().strip())
-            if not (0 <= uv_dist <= X_END_WITH_UV):
+            if not (0 <= uv_dist <= X_END):
                 raise ValueError
         except ValueError:
             if self.auto_uv_var.get():
-                messagebox.showerror("错误", f"UV灯水平偏移必须是 0 ~ {fmt_pos(X_END_WITH_UV)} 之间的数字")
+                messagebox.showerror("错误", f"UV灯水平偏移必须是 0 ~ {fmt_pos(X_END)} 之间的数字")
                 return
             uv_dist = X_END  # 未启用自动UV灯时该值无意义
         self._uv_dist = uv_dist
@@ -2233,31 +2233,25 @@ class MainWindow(tk.Tk):
         self._do_flash_pause()
 
     def _do_flash_pause(self):
-        """压墨完成后（或未启用/失败），执行闪喷"""
-        self._append_log("[自动] 暂停闪喷\n")
-        self._send_flash()
-        self.status_var.set("闪喷中... 2s 后结束闪喷")
-        self._flash_after = self.after(FLASH_PAUSE_MS, self._flash_resume)
+        """维护闪喷与界面的「闪喷 2 秒」使用同一流程。"""
+        if not self._start_timed_flash(on_done=self._on_maintenance_flash_done):
+            self._on_maintenance_flash_done(False, "无法启动维护闪喷，请检查 MFC 连接和闪喷状态")
+            return
+        self.status_var.set("维护闪喷：确认开启后闪喷 2 秒")
 
-    def _flash_resume(self):
-        """闪喷暂停结束：若闪喷仍开启则先发送结束命令，确认关闭后再移动 X"""
-        self._flash_after = None
-        if not self._auto_active or self._defer_next_action():
+    def _on_maintenance_flash_done(self, success, reason):
+        if not self._auto_active:
             return
-        self._flash_pausing = False
-        if self.flash_on:
-            self._flash_wait_off = True
-            self._append_log("[自动] 发送结束闪喷命令\n")
-            self._send_flash()
-            self.status_var.set("结束闪喷中...")
-            self._flash_wait_after = self.after(FLASH_WAIT_TIMEOUT_MS, self._flash_wait_timeout)
-            return
-        self._proceed_after_flash()
+        if success:
+            self._proceed_after_flash()
+        else:
+            self._auto_abort(reason)
 
     def _proceed_after_flash(self):
         """结束闪喷确认后，按手动/服务端任务类型继续对应流程。"""
         if not self._auto_active or self._defer_next_action():
             return
+        self._flash_pausing = False
         if (self._auto_mode == "server"
                 and self._auto_leg == "server_flash_pause"):
             self._append_log(
@@ -2269,23 +2263,11 @@ class MainWindow(tk.Tk):
         self._wait_target("X", X_HOME)
         self._auto_uv_update()
 
-    def _flash_wait_timeout(self):
-        """结束闪喷回送超时保护：超时后直接继续移动，避免卡住"""
-        self._flash_wait_after = None
-        if self._flash_wait_off:
-            self._flash_wait_off = False
-            self._append_log("[自动] 结束闪喷回送超时，继续移动\n")
-            self._proceed_after_flash()
-
     def _cancel_flash_pause(self):
-        """取消未执行的闪喷定时器并停止警告音（停止/中止/急停/断开时调用）"""
-        for attr in ("_flash_after", "_flash_wait_after", "_server_stop_after"):
-            timer = getattr(self, attr, None)
-            if timer is not None:
-                self.after_cancel(timer)
-                setattr(self, attr, None)
+        """不再继续打印，但保留已经发出的闪喷的自动关闭。"""
+        self._clear_timed_flash_timer("_server_stop_after")
+        self._timed_flash_done = None
         self._flash_pausing = False
-        self._flash_wait_off = False
 
     def _z_step_down(self):
         """X 循环累计计数达阈值时，按配置下降 Z（不阻塞手动循环）。"""
@@ -2351,15 +2333,13 @@ class MainWindow(tk.Tk):
         self._append_log(f"[自动] 设置 X 轴速度 V={speed}\n")
 
     def _begin_x_end_motion(self):
-        """按配置文件的 X_END 开始 X 运动。"""
-        target = X_END_WITH_UV if (self._auto_mode == "server" and self.auto_uv_var.get()) else X_END
+        """去程始终使用 x_end；自动 UV 只控制灯。"""
         self._auto_leg = "end"
         self._set_x_speed(X_SPEED_OUTBOUND)
         self._append_log(
-            f"[自动] 使用配置文件的 X 终点位置 {fmt_pos(target)}\n")
-        self.sender.send_command(f"X={fmt_pos(target)}")
-        self._wait_target("X", target)
-        # 服务器模式以 X 到达终点作为 PASS 完成条件。
+            f"[自动] 使用配置文件的 X 终点位置 {fmt_pos(X_END)}\n")
+        self.sender.send_command(f"X={fmt_pos(X_END)}")
+        self._wait_target("X", X_END)
 
     def _try_start_pass(self, received_event=None, current=None, total=None,
                         step=None, empty=None):
@@ -2900,10 +2880,10 @@ class MainWindow(tk.Tk):
 
     def _on_close(self):
         self._abort_encoder_reset("关闭窗口")
+        self._timed_flash_done = None
         if self._timed_flash_after is not None:
             self._stop_timed_flash()
-        else:
-            self._cancel_timed_flash()
+        self._finish_timed_flash(False)
         self._closing = True
         self._set_press_ink_repeat(False)
         self._stop_http_api()

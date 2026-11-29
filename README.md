@@ -120,7 +120,7 @@ X 轴速度在 `config.toml` 的 `[auto_cycle]` 中配置，取值为 1~100 的�
     FC -- 否 --> HOME[向起点运动: X = X_HOME]
 
     FC -- 是, 闪喷计数清零 --> FON[发送 FLASH 开启闪喷]
-    FON --> WAIT2[等待 pause_ms 2s]
+    FON --> WAIT2[确认开启后闪喷 2 秒]
     WAIT2 --> FCHK{闪喷仍开启?}
     FCHK -- 是 --> FOFF[发送 FLASH 关闭, 等待回送确认/超时]
     FOFF --> HOME
@@ -170,12 +170,12 @@ flowchart TD
     YSTEP --> YWAIT[等待 Y 移动到位]
     YWAIT --> UVMODE{自动UV灯已开启?}
     UVMODE -- 否 --> END[使用 config.toml 的 x_end<br/>向 X 终点运动]
-    UVMODE -- 是 --> UVEND[使用 config.toml 的 x_end_withuv<br/>向 X 终点运动]
+    UVMODE -- 是 --> UVEND[同样使用 config.toml 的 x_end<br/>向 X 终点运动]
     UVEND --> UVON{X ≥ uv_offset?}
     UVON -- 是 --> LAMPON[开启 UV 灯]
     UVON -- 否 --> UVON
     END --> ARRIVE[X 到达 x_end 即视为 PASS 扫描完成]
-    LAMPON --> UVARRIVE[等待 X 到达 x_end_withuv]
+    LAMPON --> UVARRIVE[等待 X 到达 x_end]
     UVARRIVE --> ARRIVE_UV[终点保持 UV 开启，PASS 扫描完成]
     ARRIVE_UV --> COUNT
     ARRIVE --> COUNT[闪喷计数 +1<br/>界面显示计数]
@@ -235,22 +235,21 @@ flowchart TD
 | --- | --- |
 | `[auto_cycle] x_home / x_end` | X 轴往返端点 |
 | `[auto_cycle] y_home` | prehome 阶段 X 到位后，Y 移动到的起始位置 |
-| `[auto_cycle] x_end_withuv` | 自动 UV 开启时 PASS 使用的 X 终点 |
 | `[auto_cycle] uv_offset` | 自动 UV 开关阈值；去程 X ≥ 此位置时开灯，回程 X < 此位置时关灯，默认 `120 mm` |
 | `[auto_cycle] pass_stop_wait_seconds` | PASS 到达 X 终点后的等待时间（秒） |
 | `[z_step] layers / step` | 打印层数每达到 `layers` 的倍数下降 `step` mm |
 | `[flash] interval` | 维护闪喷间隔，即累计多少次 X 到达终点后执行一次维护闪喷；仅通过配置文件设置，UI 不提供输入框；必须为正整数，默认 `10` |
-| `[flash] pause_ms` | 维护闪喷暂停时长 (ms) |
+| `[flash] wait_timeout_ms` | 定时闪喷开、关命令各自等待 MFC 确认的超时（毫秒） |
 | `[flash] x_offset` | 开启维护闪喷前 X 轴正向偏移量 (mm)，默认 `0` |
 
 ### 维护闪喷（PASS 终点计数达到间隔时）
 
-达到配置的闪喷间隔后，先按 `[flash].x_offset` 让 X 轴正向偏移并等待到位，再发送 `FLASH` 开启闪喷；等待 `pause_ms` 后若闪喷仍开启则再次发送 `FLASH` 关闭并等待回送确认（带超时保护），确认关闭后继续流程。服务器驱动流程不执行自动压墨。
+达到配置的闪喷间隔后，先按 `[flash].x_offset` 让 X 轴正向偏移并等待到位，再执行和「闪喷 2 秒」按钮相同的流程：MFC 确认开启后计时 2 秒，然后发送关闭命令。确认关闭后才继续；命令失败、确认超时或连接中断时，中止自动流程并提示检查 MFC 状态。服务器驱动流程不执行自动压墨。
 
 ### 自动 UV 灯（可选）
 
 - 自动 UV 关闭时，PASS 使用 `x_end`，X 到达终点即完成，不发送 `q` 急停。
-- 自动 UV 开启时，PASS 使用 `x_end_withuv`；去程 X ≥ `[auto_cycle] uv_offset` 时开灯，到达终点不关灯。终点等待、维护闪喷及回程前半段保持已开启的灯，直到回程 X < 同一阈值时关闭；等于阈值时仍保持开启，回程不会自动重新开灯。其他运动段保持关灯。
+- 自动 UV 开启时，PASS 仍使用 `x_end`；去程 X ≥ `[auto_cycle] uv_offset` 时开灯，到达终点不关灯。终点等待、维护闪喷及回程前半段保持已开启的灯，直到回程 X < 同一阈值时关闭；等于阈值时仍保持开启，回程不会自动重新开灯。其他运动段保持关灯。
 - 例如阈值为 `100 mm`：去程到 `X=100` 开灯，终点继续亮，回程降至 `X<100` 后关灯。
 - 停止/中止/急停、任务完成或取消“自动UV灯”时仍按原逻辑请求关灯；网络断开后不能保证设备实际已关灯，需确认设备状态，必要时使用硬件急停。
 

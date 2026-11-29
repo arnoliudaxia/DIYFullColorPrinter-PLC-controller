@@ -21,7 +21,8 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           "Y": (-5, 120), "Z": (-60, 125)}, CMD_ESTOP="q", MIN_INTERVAL=0,
           EncoderResetWorkflow=EncoderResetWorkflow, X_ZERO=0, X_HOME=-5, Y_HOME=0,
           fmt_pos=lambda value: f"{value:g}",
-          SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH")
+          SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH",
+          FLASH_WAIT_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000)
 for node in TREE.body:
     if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id.endswith("PATTERN")
@@ -698,8 +699,9 @@ class IntegrationTests(unittest.TestCase):
                         _maintenance_pending=set(), _pending={}, _retry_timers={},
                         _auto_active=False, flash_on=False, _press_ink_repeat_enabled=False,
                         _timed_flash_channel=None, _timed_flash_after=None,
-                        _press_ink_repeat_after=None, _flash_pausing=False, _flash_wait_off=False,
-                        _flash_after=None, _flash_wait_after=None, _server_stop_after=None,
+                        _timed_flash_reply_after=None, _timed_flash_done=None,
+                        _timed_flash_stopping=False, _server_stop_after=None,
+                        _press_ink_repeat_after=None, _flash_pausing=False,
                         positions={"X": 0, "Y": 0, "Z": 0}, _closing=False,
                         _ui_queue=queue.Queue(), _workflow_paused=False,
                         auto_uv_var=mock.Mock(get=lambda: False))
@@ -870,7 +872,7 @@ class IntegrationTests(unittest.TestCase):
         for key, value in (("_auto_active", True), ("_pending", {"Y": 1}),
                            ("_maintenance_pending", {"PRESS_INK"}), ("flash_on", True),
                            ("_press_ink_repeat_enabled", True), ("_flash_pausing", True),
-                           ("_press_ink_repeat_after", 1), ("_flash_after", 1),
+                           ("_press_ink_repeat_after", 1), ("_timed_flash_channel", object()),
                            ("_server_stop_after", 1)):
             with self.subTest(key=key):
                 old = getattr(self.w, key)
@@ -1043,6 +1045,21 @@ class IntegrationTests(unittest.TestCase):
                 if target == "plc":
                     self.assertIn(("MFC", "ENCODER_RESET_CANCEL TOKEN=7"), self.events)
 
+    def test_server_pass_uses_same_x_end_with_or_without_auto_uv(self):
+        self.w._auto_mode = "server"
+        self.w._wait_target = mock.Mock()
+        self.w.sender.send_command = mock.Mock()
+        with mock.patch.dict(NS, X_END=200.0, X_SPEED_OUTBOUND=120):
+            for auto_uv in (False, True):
+                with self.subTest(auto_uv=auto_uv):
+                    self.w.auto_uv_var.get.return_value = auto_uv
+                    self.w.sender.send_command.reset_mock()
+                    self.w._wait_target.reset_mock()
+                    self.w._begin_x_end_motion()
+                    self.assertEqual(self.w.sender.send_command.call_args_list,
+                                     [mock.call("V=120"), mock.call("X=200")])
+                    self.w._wait_target.assert_called_once_with("X", 200.0)
+
     def test_continuous_flash_has_no_timer_and_stops_on_second_click(self):
         self.w.scan.send = lambda line: self.w.scan._send_on_socket(self.w.scan.sock, line)
         self.w._toggle_manual_flash()
@@ -1060,7 +1077,7 @@ class IntegrationTests(unittest.TestCase):
         self.w._start_timed_flash()
         self.w._toggle_manual_flash()
         self.assertEqual(self.events, [("MFC", "FLASH")])
-        self.assertFalse(self.clock.timers)
+        self.assertIsNone(self.w._timed_flash_after)
         self.response("OK FLASH BEFORE=OFF AFTER=ON")
         self.clock.advance(1.99)
         self.assertEqual(self.events, [("MFC", "FLASH")])
@@ -1070,6 +1087,30 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(self.w.flash_on)
         self.assertIsNone(self.w._timed_flash_channel)
         self.assertFalse(self.clock.timers)
+
+    def test_maintenance_flash_waits_for_close_ack_before_continuing(self):
+        self.w._auto_active = True
+        self.w._proceed_after_flash = mock.Mock()
+        self.w._do_flash_pause()
+        self.response("OK FLASH BEFORE=OFF AFTER=ON")
+        self.clock.advance(1.99)
+        self.assertEqual(self.events, [("MFC", "FLASH")])
+        self.clock.advance(0.02)
+        self.assertEqual(self.events, [("MFC", "FLASH"), ("MFC", "FLASH")])
+        self.w._proceed_after_flash.assert_not_called()
+        self.response("OK FLASH BEFORE=ON AFTER=OFF")
+        self.w._proceed_after_flash.assert_called_once_with()
+
+    def test_maintenance_flash_close_timeout_aborts_instead_of_continuing(self):
+        self.w._auto_active = True
+        self.w._auto_abort = mock.Mock()
+        self.w._proceed_after_flash = mock.Mock()
+        self.w._do_flash_pause()
+        self.response("OK FLASH BEFORE=OFF AFTER=ON")
+        self.clock.advance(2)
+        self.clock.advance(5)
+        self.w._auto_abort.assert_called_once()
+        self.w._proceed_after_flash.assert_not_called()
 
     def test_timed_flash_does_not_send_stop_on_reconnected_socket(self):
         self.w._start_timed_flash()
