@@ -895,6 +895,8 @@ class MainWindow(tk.Tk):
         # 位置/开关状态以设备周期性上报的状态帧为准
         self.positions = {axis: 0.0 for axis in AXIS_LIMITS}
         self.uv_on = False
+        self._uv_pending = None  # 等待 PLC 状态确认的灯状态（D 是切换命令）
+        self._uv_deferred = None
         self.roller_on = False
         self.flash_on = False  # 闪喷状态，以服务器回送的 AFTER 为准
         self._timed_flash_channel = None
@@ -1257,9 +1259,12 @@ class MainWindow(tk.Tk):
         self.uv_dist_var = tk.StringVar(value=fmt_pos(UV_OFFSET_DEFAULT))
         ttk.Entry(row2, textvariable=self.uv_dist_var, width=8).pack(side="left", padx=2)
         # 自动UV灯: 去程到阈值开灯，终点保持，回程越过同一阈值后关灯
-        self.auto_uv_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row2, text="自动UV灯", variable=self.auto_uv_var,
-                        command=self._auto_uv_toggled).pack(side="left", padx=16)
+        self.auto_uv_outbound_var = tk.BooleanVar(value=False)
+        self.auto_uv_return_var = tk.BooleanVar(value=False)
+        for label, choice in (("去程开 UV", self.auto_uv_outbound_var),
+                              ("回程开 UV", self.auto_uv_return_var)):
+            ttk.Checkbutton(row2, text=label, variable=choice,
+                            command=self._auto_uv_toggled).pack(side="left", padx=8)
 
         # 打印中维护闪喷：自动循环中 X 到达终点累计计数，达间隔时暂停闪喷
         row3 = ttk.Frame(frame)
@@ -2122,7 +2127,7 @@ class MainWindow(tk.Tk):
         self.eta_var.set("")
         self._update_job_progress()
         self._update_pass_progress()
-        if self.auto_uv_var.get():
+        if self._auto_uv_enabled():
             self._set_uv(False)
         self._y_start = 0.0
         self._auto_ystep = 10.0
@@ -2166,7 +2171,7 @@ class MainWindow(tk.Tk):
             if not (0 <= uv_dist <= X_END):
                 raise ValueError
         except ValueError:
-            if self.auto_uv_var.get():
+            if self._auto_uv_enabled():
                 messagebox.showerror("错误", f"UV灯水平偏移必须是 0 ~ {fmt_pos(X_END)} 之间的数字")
                 return
             uv_dist = X_END  # 未启用自动UV灯时该值无意义
@@ -2240,8 +2245,6 @@ class MainWindow(tk.Tk):
         self._pass_current = self._pass_total = 0
         self._update_pass_progress()
         self._set_uv(False)
-        if self.auto_uv_var.get():
-            self._set_uv(False)
         self._append_log(f"[自动] 已中止: {reason}\n")
         messagebox.showwarning("自动循环中止", reason)
 
@@ -2689,8 +2692,7 @@ class MainWindow(tk.Tk):
         if self._auto_leg == "end":
             if self._auto_mode == "server":
                 # 服务器模式以 X 到达配置终点即视为 PASS 完成，不再等待或急停。
-                # 自动UV保持开启，直到回程越过原开灯位置；未启用时沿用原关闭行为。
-                if not self.auto_uv_var.get():
+                if not self._auto_uv_enabled():
                     self._set_uv(False)
                 self._flash_count += 1
                 self._update_auto_counts()
@@ -2801,42 +2803,48 @@ class MainWindow(tk.Tk):
     # ---------- UV 灯 / 滚子 ----------
 
     def _toggle_uv(self):
-        self.sender.send_command(CMD_UV_LAMP)
-        self.uv_on = not self.uv_on
-        self.uv_btn.config(text=f"UV 灯: {'开' if self.uv_on else '关'}")
+        effective = self._uv_pending if self._uv_pending is not None else self.uv_on
+        self._set_uv(not effective)
 
     def _set_uv(self, on: bool):
-        """按目标状态开关 UV 灯（状态已一致时不发指令）"""
-        if self.uv_on == on:
+        """D 是切换而非设值；上条指令未确认时只记录最新目标，不重复切换。"""
+        self._uv_deferred = on
+        self._send_deferred_uv()
+
+    def _send_deferred_uv(self):
+        if self._uv_pending is not None or self._uv_deferred is None:
             return
-        self.sender.send_command(CMD_UV_LAMP)
-        self.uv_on = on
-        self.uv_btn.config(text=f"UV 灯: {'开' if on else '关'}")
+        on, self._uv_deferred = self._uv_deferred, None
+        if self.sender.connected and self.uv_on != on and self.sender.send_command(CMD_UV_LAMP):
+            self._uv_pending = on
+
+    def _auto_uv_enabled(self):
+        return self.auto_uv_outbound_var.get() or self.auto_uv_return_var.get()
 
     def _auto_uv_update(self):
-        """去程开灯后跨越终点等待/维护，回程越过同一位置才关灯。"""
-        if not self.auto_uv_var.get():
-            return
-        hold_legs = ("end", "wait_after_pass_stop", "server_flash_offset",
-                     "server_flash_pause", "pass_return_home", "home")
-        if not (self._auto_active and self._auto_leg in hold_legs):
-            self._set_uv(False)
-        elif self._auto_leg in ("pass_return_home", "home"):
-            # 已在阈值内侧时立即关闭，不必再等待下一帧 POS。
-            self._auto_uv_position_check(self.positions["X"])
+        self._auto_uv_position_check(self.positions["X"])
 
     def _auto_uv_position_check(self, x: float):
-        """去程 X>=阈值开灯；回程 X<阈值关灯，回程绝不自动重开。"""
-        if not (self.auto_uv_var.get() and self._auto_active):
+        outbound = self.auto_uv_outbound_var.get()
+        returning = self.auto_uv_return_var.get()
+        if not (outbound or returning):
+            return  # 两项都关闭时不接管手动 UV。
+        if not self._auto_active:
             return
-        if self._auto_leg == "end" and x >= self._uv_dist:
-            self._set_uv(True)
-        elif self._auto_leg in ("pass_return_home", "home") and x < self._uv_dist:
+        leg = self._auto_leg
+        if leg in ("wait_after_pass_stop", "server_flash_offset", "server_flash_pause") or self._flash_pausing:
+            # 两程都选时延续去程灯状态；单程模式在终点停顿时关灯。
+            if not (outbound and returning):
+                self._set_uv(False)
+        elif leg == "end":
+            self._set_uv(outbound and x >= self._uv_dist)
+        elif leg in ("pass_return_home", "home"):
+            self._set_uv(returning and x >= self._uv_dist)
+        else:
             self._set_uv(False)
 
     def _auto_uv_toggled(self):
-        """勾选框状态改变: 取消勾选立即关灯，勾选则按当前循环段应用"""
-        if self.auto_uv_var.get():
+        if self._auto_uv_enabled():
             self._auto_uv_update()
         else:
             self._set_uv(False)
@@ -2876,7 +2884,7 @@ class MainWindow(tk.Tk):
         self.eta_var.set("")
         self._y_start = 0.0
         self._unlock_all()
-        if self.auto_uv_var.get():
+        if self._auto_uv_enabled():
             self._set_uv(False)
         self._append_log("[停止] 已发送 q，强制终止打印并清空任务事件\n")
 
@@ -2905,6 +2913,8 @@ class MainWindow(tk.Tk):
             for axis in self.positions:
                 self._refresh_position(axis)
             self.uv_on = uv
+            if self._uv_pending == uv:
+                self._uv_pending = None
             self.roller_on = roller
             self.uv_btn.config(text=f"UV 灯: {'开' if uv else '关'}")
             self.roller_btn.config(text=f"滚子: {'运行' if roller else '停止'}")
@@ -2917,6 +2927,7 @@ class MainWindow(tk.Tk):
                 # 否则回程最后一帧可能直接启动下一PASS，遗漏本次关灯。
                 self._auto_uv_position_check(x)
                 self._check_arrival()
+                self._send_deferred_uv()
         self._post_ui(update)
 
     def _on_state_change(self, connected: bool, msg: str):
@@ -2929,6 +2940,7 @@ class MainWindow(tk.Tk):
                 self._abort_encoder_reset("PLC 连接断开/切换")
             if not current_connected:
                 self._plc_status_socket = None
+                self._uv_pending = self._uv_deferred = None
                 self._maintenance_pending.clear()
                 # 断开后清空等待目标并解锁，避免卡死
                 self._pending.clear()

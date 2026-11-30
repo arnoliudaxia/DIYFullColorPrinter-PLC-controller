@@ -24,7 +24,7 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH",
           FLASH_WAIT_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000,
           Y_TIMEOUT_MS=0, X_END=200,
-          X_SPEED_OUTBOUND=100, X_SPEED_RETURN=100)
+          X_SPEED_OUTBOUND=100, X_SPEED_RETURN=100, CMD_UV_LAMP="D")
 for node in TREE.body:
     if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id.endswith("PATTERN")
@@ -707,7 +707,9 @@ class IntegrationTests(unittest.TestCase):
                         _press_ink_repeat_after=None, _flash_pausing=False,
                         positions={"X": 0, "Y": 0, "Z": 0}, _closing=False,
                         _ui_queue=queue.Queue(), _workflow_paused=False,
-                        auto_uv_var=mock.Mock(get=lambda: False))
+                        uv_on=False, _uv_pending=None, _uv_deferred=None,
+                        auto_uv_outbound_var=mock.Mock(get=lambda: False),
+                        auto_uv_return_var=mock.Mock(get=lambda: False))
         for key, value in defaults.items():
             setattr(w, key, value)
         w.sender = FakeSender(self.clock, self.events)
@@ -1053,7 +1055,7 @@ class IntegrationTests(unittest.TestCase):
         w._auto_active, w._auto_mode, w._auto_leg = True, "server", "end"
         w._active_layer, w._pass_current, w._pass_total = 2, 3, 6
         w.positions.update(X=200.0, Y=10.0)
-        w.auto_uv_var.get = lambda: auto_uv
+        w.auto_uv_outbound_var.get = w.auto_uv_return_var.get = lambda: auto_uv
         w.uv_on = auto_uv
         w._uv_dist = 100.0
         w._set_uv = mock.Mock()
@@ -1134,13 +1136,55 @@ class IntegrationTests(unittest.TestCase):
         with mock.patch.dict(NS, X_END=200.0, X_SPEED_OUTBOUND=120):
             for auto_uv in (False, True):
                 with self.subTest(auto_uv=auto_uv):
-                    self.w.auto_uv_var.get.return_value = auto_uv
+                    self.w.auto_uv_outbound_var.get = lambda: auto_uv
+                    self.w.auto_uv_return_var.get = lambda: auto_uv
                     self.w.sender.send_command.reset_mock()
                     self.w._wait_target.reset_mock()
                     self.w._begin_x_end_motion()
                     self.assertEqual(self.w.sender.send_command.call_args_list,
                                      [mock.call("V=120"), mock.call("X=200")])
                     self.w._wait_target.assert_called_once_with("X", 200.0)
+
+    def test_auto_uv_can_select_each_leg_independently(self):
+        w = self.w
+        w._auto_active = True
+        w._uv_dist = 100.0
+        w._set_uv = mock.Mock()
+        for outbound, returning in ((False, False), (True, False), (False, True), (True, True)):
+            w.auto_uv_outbound_var.get = lambda: outbound
+            w.auto_uv_return_var.get = lambda: returning
+            for leg, x, expected in (
+                    ("end", 99, False), ("end", 100, outbound), ("end", 200, outbound),
+                    ("wait_after_pass_stop", 200, None if outbound and returning else False),
+                    ("server_flash_pause", 205, None if outbound and returning else False),
+                    ("pass_return_home", 200, returning), ("pass_return_home", 99, False),
+                    ("home", 200, returning), ("pass_ystep", 200, False)):
+                with self.subTest(outbound=outbound, returning=returning, leg=leg, x=x):
+                    w._auto_leg = leg
+                    w._set_uv.reset_mock()
+                    w._auto_uv_position_check(x)
+                    if expected is None or not (outbound or returning):
+                        w._set_uv.assert_not_called()
+                    else:
+                        w._set_uv.assert_called_once_with(expected)
+
+    def test_uv_waits_for_plc_confirmation_before_sending_next_toggle(self):
+        w = self.w
+        w._auto_active = True
+        w._auto_leg = "end"
+        w._uv_dist = 100.0
+        w.auto_uv_outbound_var.get = lambda: True
+        self.pos(155)
+        self.pos(160)  # PLC 仍报灯灭，不能重复发送 D。
+        self.assertEqual(self.queued_plc_commands(), ["D"])
+        w._auto_leg = "wait_after_pass_stop"
+        w._auto_uv_update()
+        self.assertEqual(self.queued_plc_commands(), ["D"])
+        w._on_status("POS:X=200,Y=0,Z=0,D=1,G=0", w.sender.sock, self.clock.now)
+        self.assertEqual(self.queued_plc_commands(), ["D", "D"])
+        w._on_status("POS:X=200,Y=0,Z=0,D=0,G=0", w.sender.sock, self.clock.now)
+        self.assertIsNone(w._uv_pending)
+        self.assertEqual(self.queued_plc_commands(), ["D", "D"])
 
     def test_continuous_flash_has_no_timer_and_stops_on_second_click(self):
         self.w.scan.send = lambda line: self.w.scan._send_on_socket(self.w.scan.sock, line)

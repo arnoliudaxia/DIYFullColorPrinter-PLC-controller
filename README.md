@@ -168,16 +168,8 @@ flowchart TD
     EMPTY -- 是，跳过Y/X运动 --> XHOME
     EMPTY -- 否 --> YSTEP[解析 STEP: μm ÷ 1000 = mm<br/>四舍五入到两位小数后移动 Y]
     YSTEP --> YWAIT[等待 Y 移动到位]
-    YWAIT --> UVMODE{自动UV灯已开启?}
-    UVMODE -- 否 --> END[使用 config.toml 的 x_end<br/>向 X 终点运动]
-    UVMODE -- 是 --> UVEND[同样使用 config.toml 的 x_end<br/>向 X 终点运动]
-    UVEND --> UVON{X ≥ uv_offset?}
-    UVON -- 是 --> LAMPON[开启 UV 灯]
-    UVON -- 否 --> UVON
+    YWAIT --> END[向 x_end 运动<br/>勾选去程开 UV 时，X ≥ uv_offset 开灯]
     END --> ARRIVE[X 到达 x_end 即视为 PASS 扫描完成]
-    LAMPON --> UVARRIVE[等待 X 到达 x_end]
-    UVARRIVE --> ARRIVE_UV[终点保持 UV 开启，PASS 扫描完成]
-    ARRIVE_UV --> COUNT
     ARRIVE --> COUNT[闪喷计数 +1<br/>界面显示计数]
     COUNT --> FLASH_DUE{启用维护闪喷 且<br/>闪喷计数 ≥ flash.interval?}
     FLASH_DUE -- 是 --> FLASH_RESET[执行维护闪喷<br/>闪喷计数清零]
@@ -186,7 +178,7 @@ flowchart TD
     XOFFSET_WAIT --> STOP_WAIT[按 config.toml 配置等待]
     FLASH_DUE -- 否 --> STOP_WAIT
     STOP_WAIT --> XHOME[移动 X 到起始位置 X_HOME]
-    XHOME --> XHOME_WAIT[等待 X 到位<br/>自动UV: 回程 X 小于 uv_offset 时关灯]
+    XHOME --> XHOME_WAIT[等待 X 到位<br/>勾选回程开 UV 时，X ≥ uv_offset 开灯]
     XHOME_WAIT --> PASS_DONE{CURRENT < TOTAL?}
     PASS_DONE -- 是 --> WAIT_PASS
     PASS_DONE -- 否 --> LISTEN
@@ -235,7 +227,7 @@ flowchart TD
 | --- | --- |
 | `[auto_cycle] x_home / x_end` | X 轴往返端点 |
 | `[auto_cycle] y_home` | prehome 阶段 X 到位后，Y 移动到的起始位置 |
-| `[auto_cycle] uv_offset` | 自动 UV 开关阈值；去程 X ≥ 此位置时开灯，回程 X < 此位置时关灯，默认 `120 mm` |
+| `[auto_cycle] uv_offset` | 自动 UV 的共用 X 轴阈值；勾选的行程在 X ≥ 阈值时开灯，默认 `120 mm` |
 | `[auto_cycle] pass_stop_wait_seconds` | PASS 到达 X 终点后的等待时间（秒） |
 | `[z_step] layers / step` | 打印层数每达到 `layers` 的倍数下降 `step` mm |
 | `[flash] interval` | 维护闪喷间隔，即累计多少次 X 到达终点后执行一次维护闪喷；仅通过配置文件设置，UI 不提供输入框；必须为正整数，默认 `10` |
@@ -249,7 +241,7 @@ flowchart TD
 ### 自动 UV 灯（可选）
 
 - 自动 UV 关闭时，PASS 使用 `x_end`，X 到达终点即完成，不发送 `q` 急停。
-- 自动 UV 开启时，PASS 仍使用 `x_end`；去程 X ≥ `[auto_cycle] uv_offset` 时开灯，到达终点不关灯。终点等待、维护闪喷及回程前半段保持已开启的灯，直到回程 X < 同一阈值时关闭；等于阈值时仍保持开启，回程不会自动重新开灯。其他运动段保持关灯。
+- 「去程开 UV」和「回程开 UV」可独立勾选，共用 X 位置阈值。只选去程时，到终点后关灯；只选回程时，去程及终点等待不亮，从回程开始按阈值开灯。两项都选时，终点等待及维护闪喷期间保持去程灯状态，回程低于阈值后关灯。两项都不选则不自动开灯。无论如何设置，PASS 的 X 终点仍使用 `x_end`。
 
 ### PASS 预读和 X/Y 重叠运动
 
