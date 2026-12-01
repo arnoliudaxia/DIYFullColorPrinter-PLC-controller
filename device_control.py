@@ -1460,8 +1460,6 @@ class MainWindow(tk.Tk):
                 messagebox.showwarning("提示", "扫描服务器未连接")
                 return
             if self.scan.send(f"{cmd}\r\n"):
-                # 原始命令缺乏统一完成语义，停止后才能开始编码器维护。
-                self._maintenance_pending.add("CUSTOM")
                 self._append_log(f"[自定义] 发送: {cmd}\r\n")
         else:
             if not self.sender.connected:
@@ -1470,7 +1468,6 @@ class MainWindow(tk.Tk):
             if cmd.lower() == CMD_ESTOP:
                 self._emergency_stop()
                 return
-            self._maintenance_pending.add("CUSTOM_PLC")
             self.sender.send_command(cmd)
             self._append_log(f"[自定义] 发送: {cmd}\r\n")
 

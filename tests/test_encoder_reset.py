@@ -1257,6 +1257,26 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(self.w._encoder_active())
         self.w._connect_in_background.assert_not_called()
 
+    def test_custom_commands_leave_no_encoder_reset_busy_marker(self):
+        w = self.w
+        w.custom_cmd_var = mock.Mock(get=lambda: "xyz=0")
+        w.custom_target_var = mock.Mock(get=lambda: "PLC")
+        w._send_custom_cmd()
+        self.assertEqual(self.queued_plc_commands(), ["xyz=0"])
+        self.assertFalse(w._maintenance_pending)
+        w.sender.idle = False
+        w._start_encoder_reset()
+        self.assertFalse(w._encoder_active())
+        w.sender.flush()
+        w.sender.idle = True
+        w.scan.send = lambda line: w.scan._send_on_socket(w.scan.sock, line)
+        w.custom_cmd_var.get = lambda: "PING"
+        w.custom_target_var.get = lambda: "扫描服务器"
+        w._send_custom_cmd()
+        self.assertIn(("MFC", "PING"), self.events)
+        self.assertFalse(w._maintenance_pending)
+        self.start()
+
     def test_custom_and_maintenance_commands_blocked_during_reset(self):
         self.start()
         self.w.custom_cmd_var = mock.Mock(get=lambda: "X=100")
