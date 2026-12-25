@@ -26,6 +26,8 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           Y_TIMEOUT_MS=0, X_END=200,
           X_SPEED_OUTBOUND=100, X_SPEED_RETURN=100, CMD_UV_LAMP="D")
 for node in TREE.body:
+    if isinstance(node, ast.FunctionDef) and node.name == "command_frame":
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), NS)
     if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id.endswith("PATTERN")
             for target in node.targets):
@@ -673,6 +675,9 @@ class FakeSender:
                     callback(self.clock.now)
         self.commands.clear()
 
+    def cancel_motion(self):
+        self.commands.clear()
+
     def revoke_guard(self, safety):
         safety.clear()
 
@@ -751,7 +756,7 @@ class IntegrationTests(unittest.TestCase):
         self.w._on_scan_response(line, channel or self.w.scan.sock)
 
     def pos(self, x, received_at=None, channel=None):
-        self.w._on_status(f"POS:X={x},Y=0,Z=0,D=0,G=0",
+        self.w._on_status(f"POS:X={x},Y=0,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE",
                           channel or self.w.sender.sock,
                           self.clock.now if received_at is None else received_at)
 
@@ -792,15 +797,15 @@ class IntegrationTests(unittest.TestCase):
         self.response("OK ENCODER_RESET_END TOKEN=7")
         self.assertFalse(self.w._encoder_active())
         self.assertEqual(self.events, [("MFC", "ENCODER_RESET_BEGIN TOKEN=7"),
-            ("PLC", "X=0"), ("MFC", "RESET_ENCODER TOKEN=7"), ("PLC", "X=-5"),
+            ("PLC", "x=0"), ("MFC", "RESET_ENCODER TOKEN=7"), ("PLC", "x=-5"),
             ("MFC", "ENCODER_RESET_END TOKEN=7")])
         self.w._set_reset_lock.assert_has_calls([mock.call(True), mock.call(False)])
         self.assertFalse(self.clock.timers)
 
     def test_configured_targets_are_passed_as_keywords_and_formatted_for_motion(self):
         for zero, home, zero_cmd, home_cmd in (
-                (2, -3, "X=2", "X=-3"),
-                (12.25, 3.75, "X=12.25", "X=3.75")):
+                (2, -3, "x=2", "x=-3"),
+                (12.25, 3.75, "x=12.25", "x=3.75")):
             with self.subTest(zero=zero, home=home):
                 self.setUp()
                 with mock.patch.dict(NS, X_ZERO=zero, X_HOME=home):
@@ -837,7 +842,7 @@ class IntegrationTests(unittest.TestCase):
         self.clock.advance(0.11)
         self.assertEqual(self.w._reset_workflow.phase, "to_return")
         self.assertEqual(len(self.w.sender.commands), 1)
-        self.assertEqual(self.w.sender.commands[0][0], "X=-5")
+        self.assertEqual(self.w.sender.commands[0][0], "x=-5")
 
     def test_stop_during_reset_cancels_wait_and_stale_timer_cannot_queue_return(self):
         self.enter_reset()
@@ -850,7 +855,7 @@ class IntegrationTests(unittest.TestCase):
         self.clock.advance(3)
         self.w.sender.flush()
         self.assertEqual(self.events, previous)
-        self.assertNotIn(("PLC", "X=-5"), self.events)
+        self.assertNotIn(("PLC", "x=-5"), self.events)
 
     def test_reset_wait_checks_ready_and_bound_channels_before_queueing_return(self):
         for change in ("plc_lost", "mfc_lost", "not_ready", "plc_replaced", "mfc_replaced"):
@@ -870,7 +875,7 @@ class IntegrationTests(unittest.TestCase):
                 self.clock.advance(2)
                 self.assertFalse(self.w._encoder_active())
                 self.assertFalse(self.w.sender.commands)
-                self.assertNotIn(("PLC", "X=-5"), self.events)
+                self.assertNotIn(("PLC", "x=-5"), self.events)
                 self.assertFalse(self.clock.timers)
 
     def test_busy_gates_and_range_no_begin_or_motion(self):
@@ -991,7 +996,7 @@ class IntegrationTests(unittest.TestCase):
         self.w.sender.flush()
         self.assertFalse(self.w._auto_active)
         self.assertNotIn(("PLC", "q"), self.events)
-        self.assertNotIn(("PLC", "X=0"), self.events)
+        self.assertNotIn(("PLC", "x=0"), self.events)
 
     def test_sent_motion_callback_not_dispatched_still_q_on_abort(self):
         self.start()
@@ -1025,7 +1030,7 @@ class IntegrationTests(unittest.TestCase):
         self.w._emergency_stop()
         self.w.sender.flush()
         self.assertFalse(safety.is_set())
-        self.assertNotIn(("PLC", "X=0"), self.events)
+        self.assertNotIn(("PLC", "x=0"), self.events)
         self.assertFalse(self.w._encoder_active())
         self.assertFalse(self.clock.timers)
         self.response("OK RESET_ENCODER TOKEN=7 ENC=1048576")
@@ -1072,16 +1077,16 @@ class IntegrationTests(unittest.TestCase):
         self.response(preview)
         self.assertFalse(self.w.sender.commands)
         self.w._finish_server_pass()
-        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=8.74"])
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "x=-5", "y=8.74"])
         self.response(preview)  # duplicate must not move Y again
         self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=-1255 EMPTY=0")
         self.w.positions['X'] = -5.0
         self.w._check_arrival()
         self.assertEqual(self.w._pending, {"Y": 8.74})
-        self.assertNotIn("X=200", self.queued_plc_commands())
+        self.assertNotIn("x=200", self.queued_plc_commands())
         self.w.positions['Y'] = 8.74
         self.w._check_arrival()
-        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=8.74", "V=100", "X=200"])
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "x=-5", "y=8.74", "V=100", "x=200"])
 
     def test_preview_does_not_consume_next_pass_until_ready_and_skips_intervening_empty(self):
         self.prepare_pass_preview()
@@ -1090,18 +1095,45 @@ class IntegrationTests(unittest.TestCase):
         self.w.positions.update(X=-5.0, Y=12.0)
         self.w._check_arrival()
         self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=0 EMPTY=1")
-        self.assertNotIn("X=200", self.queued_plc_commands())
+        self.assertNotIn("x=200", self.queued_plc_commands())
         self.response("EVENT PASS_READY CURRENT=5 TOTAL=6 STEP=2000 EMPTY=0")
-        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y=12.00", "V=100", "X=200"])
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "x=-5", "y=12.00", "V=100", "x=200"])
 
     def test_missing_preview_retains_serial_y(self):
         self.prepare_pass_preview()
         self.w._finish_server_pass()
-        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5"])
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "x=-5"])
         self.w.positions['X'] = -5.0
         self.w._check_arrival()
         self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=2000 EMPTY=0")
-        self.assertEqual(self.queued_plc_commands(), ["V=100", "X=-5", "Y+2.00"])
+        self.assertEqual(self.queued_plc_commands(), ["V=100", "x=-5", "y=12.00"])
+
+    def test_first_pass_uses_fixed_y_target_and_waits_for_position(self):
+        self.prepare_pass_preview()
+        w = self.w
+        w.positions.update(X=-5.0, Y=50.0)
+        w._y_start = 50.0
+        w._start_server_layer_yhome()
+        self.assertEqual(w._auto_leg, "wait_pass_ready")
+        self.assertEqual(self.queued_plc_commands(), [])  # prehome 已到位
+        self.response("EVENT PASS_READY CURRENT=1 TOTAL=6 STEP=-1693.333 EMPTY=0")
+        self.assertEqual(w._auto_leg, "pass_ystep")
+        self.assertEqual(w._pending, {"Y": 48.31})
+        self.assertEqual(self.queued_plc_commands(), ["y=48.31"])
+        w._on_plc_response("OK", w.sender.sock)
+        w.positions["Y"] = 49.0
+        w._check_arrival()
+        self.assertEqual(self.queued_plc_commands(), ["y=48.31"])
+        w.positions["Y"] = 48.31
+        w._check_arrival()
+        self.assertEqual(self.queued_plc_commands(), ["y=48.31", "V=100", "x=200"])
+
+    def test_layer_still_homes_y_after_previous_layer(self):
+        self.prepare_pass_preview()
+        self.w._y_start = 50.0
+        self.w._start_server_layer_yhome()
+        self.assertEqual(self.queued_plc_commands(), ["y=50"])
+        self.assertEqual(self.w._pending, {"Y": 50.0})
 
     def test_preview_connection_loss_revokes_y_and_stops_return(self):
         self.prepare_pass_preview()
@@ -1127,10 +1159,11 @@ class IntegrationTests(unittest.TestCase):
         self.w._check_arrival()
         self.response("EVENT PASS_READY CURRENT=4 TOTAL=6 STEP=2100 EMPTY=0")
         self.w._auto_abort.assert_called_once()
-        self.assertNotIn("X=200", self.queued_plc_commands())
+        self.assertNotIn("x=200", self.queued_plc_commands())
 
     def test_server_pass_uses_same_x_end_with_or_without_auto_uv(self):
         self.w._auto_mode = "server"
+        self.w._pass_current, self.w._pass_total = 1, 6
         self.w._wait_target = mock.Mock()
         self.w.sender.send_command = mock.Mock()
         with mock.patch.dict(NS, X_END=200.0, X_SPEED_OUTBOUND=120):
@@ -1142,7 +1175,7 @@ class IntegrationTests(unittest.TestCase):
                     self.w._wait_target.reset_mock()
                     self.w._begin_x_end_motion()
                     self.assertEqual(self.w.sender.send_command.call_args_list,
-                                     [mock.call("V=120"), mock.call("X=200")])
+                                     [mock.call("V=120"), mock.call("x=200")])
                     self.w._wait_target.assert_called_once_with("X", 200.0)
 
     def test_auto_uv_can_select_each_leg_independently(self):
@@ -1180,11 +1213,32 @@ class IntegrationTests(unittest.TestCase):
         w._auto_leg = "wait_after_pass_stop"
         w._auto_uv_update()
         self.assertEqual(self.queued_plc_commands(), ["D"])
-        w._on_status("POS:X=200,Y=0,Z=0,D=1,G=0", w.sender.sock, self.clock.now)
+        w._on_status("POS:X=200,Y=0,Z=0,A=0,B=0,D=1,G=0,CMD=IDLE", w.sender.sock, self.clock.now)
         self.assertEqual(self.queued_plc_commands(), ["D", "D"])
-        w._on_status("POS:X=200,Y=0,Z=0,D=0,G=0", w.sender.sock, self.clock.now)
+        w._on_status("POS:X=200,Y=0,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE", w.sender.sock, self.clock.now)
         self.assertIsNone(w._uv_pending)
         self.assertEqual(self.queued_plc_commands(), ["D", "D"])
+
+    def test_motion_commands_use_lowercase_axis_letters(self):
+        w = self.w
+        w._move_to("Z", 70)
+        self.assertIn("z=70", self.queued_plc_commands())
+        w.step_var = mock.Mock(get=lambda: "5")
+        w._jog("Z", 1)
+        self.assertTrue(any(cmd.startswith("z+") for cmd in self.queued_plc_commands()))
+
+    def test_new_pos_frame_updates_existing_axes_and_lamp_states(self):
+        w = self.w
+        w._on_status("POS:X=+080.00,Y=+050.00,Z=+000.00,A=+000.00,B=+000.00,D=0,G=0,CMD=IDLE",
+                     w.sender.sock, self.clock.now)
+        self.assertEqual(w.positions, {"X": 80.0, "Y": 50.0, "Z": 0.0})
+        self.assertFalse(w.uv_on)
+        self.assertFalse(w.roller_on)
+        w._on_status("POS:X=-5.5,Y=12.25,Z=70.75,A=-1.25,B=2.5,D=1,G=1,CMD=RUN",
+                     w.sender.sock, self.clock.now)
+        self.assertEqual(w.positions, {"X": -5.5, "Y": 12.25, "Z": 70.75})
+        self.assertTrue(w.uv_on)
+        self.assertTrue(w.roller_on)
 
     def test_continuous_flash_has_no_timer_and_stops_on_second_click(self):
         self.w.scan.send = lambda line: self.w.scan._send_on_socket(self.w.scan.sock, line)
@@ -1279,7 +1333,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_custom_and_maintenance_commands_blocked_during_reset(self):
         self.start()
-        self.w.custom_cmd_var = mock.Mock(get=lambda: "X=100")
+        self.w.custom_cmd_var = mock.Mock(get=lambda: "x=100")
         self.w._send_custom_cmd()
         self.w._send_flash()
         self.w._send_press_ink()
@@ -1414,7 +1468,7 @@ class IntegrationTests(unittest.TestCase):
         def receive():
             if sent_known.wait(2):
                 self.clock.now = stamp[0] + 0.001
-                self.w._on_status("POS:X=0,Y=0,Z=0,D=0,G=0", plc, self.clock.now)
+                self.w._on_status("POS:X=0,Y=0,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE", plc, self.clock.now)
                 posted_pos.set()
 
         receiver = threading.Thread(target=receive)
@@ -1502,7 +1556,7 @@ class IntegrationTests(unittest.TestCase):
         self.drain_ui()
         self.assertFalse(self.w._encoder_active())
         self.assertFalse(self.w.sender.commands)
-        self.assertNotIn(("PLC", "X=-5"), self.events)
+        self.assertNotIn(("PLC", "x=-5"), self.events)
         self.assertFalse(self.clock.timers)
         stale_reset_timer()
         self.clock.advance(3)
@@ -1554,9 +1608,9 @@ class IntegrationTests(unittest.TestCase):
         self.w._post_ui = types.MethodType(Window._post_ui, self.w)
         worker = threading.Thread(target=lambda: (
             self.w._on_scan_response("OK RESET_ENCODER TOKEN=7 ENC=1048576"),
-            self.w._on_status("POS:X=0,Y=0,Z=0,D=0,G=0"),
+            self.w._on_status("POS:X=0,Y=0,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE"),
             self.w._on_scan_state(True, "connected"), self.w._on_state_change(True, "connected"),
-            self.w._on_sent("X=0")))
+            self.w._on_sent("x=0")))
         worker.start()
         worker.join(2)
         self.assertFalse(worker.is_alive())
@@ -1571,18 +1625,142 @@ class SenderTests(unittest.TestCase):
         self.sender = TcpSender(mock.Mock(), mock.Mock(), mock.Mock())
         self.sender.sock = mock.Mock()
         self.sender.connected = True
+        self.sender.on_sent.side_effect = lambda cmd: self.reply("OK")
+
+    def reply(self, text):
+        self.sender._record_reply(text, self.sender.sock, time.monotonic())
+
+    def run_commands(self, *commands):
+        sender = self.sender
+        sender.ACK_TIMEOUT = 0.005
+        for cmd in commands:
+            sender.send_command(cmd)
+        items = list(sender._queue.queue)
+        sender._queue = mock.Mock()
+        sender._queue.get.side_effect = items + [StopIteration]
+        sender._queue.get_nowait.side_effect = queue.Empty
+        with self.assertRaises(StopIteration):
+            sender._send_loop()
+        self.assertTrue(sender.idle)
+
+    def test_retry_until_ok_serializes_speed_motion_and_preview(self):
+        sent = []
+
+        def ack_after_loss(cmd):
+            sent.append(cmd)
+            self.assertLessEqual(len(sent), 7)
+            if sent.count(cmd) == {"V=100": 2, "x=200": 3, "y=50.09": 1}[cmd]:
+                self.reply("OK")
+            else:
+                self.sender._record_reply("OK", object(), time.monotonic())
+                self.sender._record_reply("OK", self.sender.sock, 0)
+
+        self.sender.on_sent.side_effect = ack_after_loss
+        self.run_commands("V=100", "x=200", "y=50.09")
+        self.assertEqual(sent, ["V=100"] * 2 + ["x=200"] * 3 + ["y=50.09"])
+
+    def test_first_pass_lost_y_reply_retries_same_absolute_target(self):
+        sent = []
+
+        def ack_retry(cmd):
+            sent.append(cmd)
+            if len(sent) >= 2:
+                self.reply("OK")
+
+        self.sender.on_sent.side_effect = ack_retry
+        self.run_commands("y=48.31", "V=100")
+        self.assertEqual(sent, ["y=48.31", "y=48.31", "V=100"])
+
+    def test_rejected_speed_does_not_release_queued_motion(self):
+        sender = self.sender
+        sender.on_motion_error = mock.Mock()
+        sender.on_sent.side_effect = lambda cmd: self.reply("ERR,RANGE,1-100")
+        self.run_commands("V=100", "x=200")
+        sender.sock.sendall.assert_called_once_with(b"V=100\r\n")
+        sender.on_motion_error.assert_called_once_with("V=100", "ERR,RANGE,1-100", sender.sock)
+
+    def test_socket_ack_stops_retry_and_disconnect_revokes_next_motion(self):
+        # 实际收发线程 + 本地 socket：首条丢 ACK，重发后 OK 分包，第二条断线。
+        sender = self.sender
+        sender.on_sent.side_effect = None
+        sender.ACK_TIMEOUT = 0.1
+        plc, peer = socket.socketpair()
+        sender.sock = plc
+        peer.settimeout(2)
+        for cmd in ("V=100", "x=200", "y=50.09"):
+            sender.send_command(cmd)
+        items = list(sender._queue.queue)
+        sender._queue = mock.Mock()
+        sender._queue.get.side_effect = items + [StopIteration]
+
+        def send():
+            try:
+                sender._send_loop()
+            except StopIteration:
+                pass
+
+        rx = threading.Thread(target=sender._recv_loop, args=(plc,), daemon=True)
+        tx = threading.Thread(target=send, daemon=True)
+        try:
+            rx.start()
+            tx.start()
+            with peer.makefile("rb") as replies:
+                self.assertEqual(replies.readline(), b"V=100\r\n")
+                peer.sendall(b"POS:X=0,Y=0,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE\r\n")
+                self.assertEqual(replies.readline(), b"V=100\r\n")
+                peer.sendall(b"O")
+                peer.sendall(b"K\r\n")
+                self.assertEqual(replies.readline(), b"x=200\r\n")
+        finally:
+            peer.close()
+            rx.join(2)
+            tx.join(2)
+            plc.close()
+        self.assertFalse(tx.is_alive() or rx.is_alive())
+        self.assertTrue(sender.idle)
+        self.assertEqual(sender.on_sent.call_args_list,
+                         [mock.call("V=100"), mock.call("V=100"), mock.call("x=200")])
+
+    def test_no_replay_of_increment_toggle_unknown_or_rejected_command(self):
+        sent = []
+
+        def fail(cmd):
+            sent.append(cmd)
+            self.assertEqual(sent.count(cmd), 1)
+            if cmd == "x=-5":
+                self.reply("ERR,UNKNOWN_CMD")
+
+        self.sender.on_sent.side_effect = fail
+        commands = ["y-1.69", "z+1", "D", "G", "xyz=0", "v=140", "x=-5"]
+        self.run_commands(*commands)
+        self.assertEqual(sent, commands)
+
+    def test_stop_cancels_missing_ack_and_already_dequeued_commands(self):
+        def stop(cmd):
+            if cmd != "q":
+                self.sender.send_urgent("q")
+
+        self.sender.on_sent.side_effect = stop
+        self.run_commands("x=200", "y=50.09")
+        self.assertEqual(self.sender.sock.sendall.call_args_list,
+                         [mock.call(b"x=200\r\n"), mock.call(b"q\r\n")])
+
+    def test_end_job_cancels_pending_retries(self):
+        self.sender.on_sent.side_effect = lambda cmd: self.sender.cancel_motion()
+        self.run_commands("x=-5", "y=50.09")
+        self.sender.sock.sendall.assert_called_once_with(b"x=-5\r\n")
 
     def test_guarded_queue_is_not_a_send_ack_and_urgent_clears_it(self):
         safety = threading.Event()
         safety.set()
         callback = mock.Mock()
-        self.assertTrue(self.sender.send_command("X=0", safety, callback))
+        self.assertTrue(self.sender.send_command("x=0", safety, callback))
         self.assertFalse(self.sender.idle)
         self.sender.sock.sendall.assert_not_called()
         callback.assert_not_called()
         safety.clear()
         self.sender.send_urgent("q")
-        self.sender.sock.sendall.assert_called_once_with(b"q")
+        self.sender.sock.sendall.assert_called_once_with(b"q\r\n")
         self.assertTrue(self.sender.idle)
         callback.assert_not_called()
 
@@ -1593,7 +1771,7 @@ class SenderTests(unittest.TestCase):
                 safety = threading.Event()
                 safety.set()
                 callback = mock.Mock()
-                self.sender.send_command("X=0", safety, callback)
+                self.sender.send_command("x=0", safety, callback)
                 if mode == "cancel":
                     safety.clear()
                 elif mode == "socket":
@@ -1605,7 +1783,7 @@ class SenderTests(unittest.TestCase):
                 with self.assertRaises(StopIteration):
                     self.sender._send_loop()
                 if mode == "valid":
-                    self.sender.sock.sendall.assert_called_once_with(b"X=0")
+                    self.sender.sock.sendall.assert_called_once_with(b"x=0\r\n")
                     callback.assert_called_once()
                 else:
                     self.sender.sock.sendall.assert_not_called()
@@ -1614,13 +1792,37 @@ class SenderTests(unittest.TestCase):
 
     def test_partial_pos_keeps_first_receipt_time_and_next_frame_is_fresh(self):
         sock = self.sender.sock
-        sock.recv.side_effect = [b"POS:X=0,Y=0", b",Z=0,D=0,G=0\r\n",
-                                 b"POS:X=-5,Y=0,Z=0,D=0,G=0\r\n", b""]
+        first = "POS:X=+080.00,Y=+050.00,Z=+000.00,A=+000.00,B=+000.00,D=0,G=0"
+        second = "POS:X=-5,Y=0,Z=0,A=0,B=0,D=1,G=0,CMD=RUN"
+        sock.recv.side_effect = [first.encode("ascii"), b",CMD=IDLE\r\n",
+                                 (second + "\r\n").encode("ascii"), b""]
         with mock.patch.object(time, "monotonic", side_effect=[1, 2, 3, 4]):
             self.sender._recv_loop(sock)
         self.assertEqual(self.sender.on_receive.call_args_list, [
-            mock.call("POS:X=0,Y=0,Z=0,D=0,G=0", sock, 1),
-            mock.call("POS:X=-5,Y=0,Z=0,D=0,G=0", sock, 3)])
+            mock.call(first + ",CMD=IDLE", sock, 1),
+            mock.call(second, sock, 3)])
+
+    def test_command_replies_and_pos_can_share_split_tcp_chunks(self):
+        on_response = self.sender.on_response = mock.Mock()
+        pos = "POS:X=100,Y=50,Z=0,A=0,B=0,D=0,G=0,CMD=IDLE"
+        sock = self.sender.sock
+        sock.recv.side_effect = [
+            b"OK\r\nERR,UNKNOWN_C", b"MD\r\n" + pos[:20].encode("ascii"),
+            (pos[20:] + "\r\nOK\r\n").encode("ascii"), b""]
+        with mock.patch.object(time, "monotonic", side_effect=[1, 2, 3, 4]):
+            self.sender._recv_loop(sock)
+        self.assertEqual(on_response.call_args_list, [
+            mock.call("OK", sock), mock.call("ERR,UNKNOWN_CMD", sock), mock.call("OK", sock)])
+        self.sender.on_receive.assert_called_once_with(pos, sock, 2)
+
+    def test_unterminated_command_reply_waits_for_delimiter(self):
+        self.sender.on_response = mock.Mock()
+        sock = self.sender.sock
+        sock.recv.side_effect = [b"OK", b"\r\nERR,UNKNOWN_C", b"MD\r\n", b""]
+        with mock.patch.object(time, "monotonic", side_effect=[1, 2, 3, 4]):
+            self.sender._recv_loop(sock)
+        self.assertEqual(self.sender.on_response.call_args_list, [
+            mock.call("OK", sock), mock.call("ERR,UNKNOWN_CMD", sock)])
 
     def test_old_receive_eof_does_not_disconnect_new_plc_socket(self):
         old, current = self.sender.sock, mock.Mock()
@@ -1638,13 +1840,13 @@ class SenderTests(unittest.TestCase):
     def test_cancel_guarded_does_not_stop_other_job_before_own_send(self):
         safety, sent = threading.Event(), threading.Event()
         safety.set()
-        self.sender.send_command("X=0", safety=safety, sent_event=sent)
+        self.sender.send_command("x=0", safety=safety, sent_event=sent)
         self.sender.cancel_guarded_motion(safety, sent, self.sender.sock)
         self.sender.sock.sendall.assert_not_called()
         self.assertFalse(safety.is_set())
         sent.set()
         self.sender.cancel_guarded_motion(safety, sent, self.sender.sock)
-        self.sender.sock.sendall.assert_called_once_with(b"q")
+        self.sender.sock.sendall.assert_called_once_with(b"q\r\n")
 
     def test_old_flow_cancel_neither_qs_new_plc_nor_clears_its_queue(self):
         old = self.sender.sock
@@ -1652,12 +1854,12 @@ class SenderTests(unittest.TestCase):
         safety.set()
         sent.set()  # 旧 A 上已经发过本流程 X；还排有下一条 guarded X。
         other.set()
-        self.sender.send_command("X=-5", safety=safety, sent_event=sent)
+        self.sender.send_command("x=-5", safety=safety, sent_event=sent)
         self.sender.disconnect(expected_sock=old)
         new = self.sender.sock = mock.Mock()
         self.sender.connected = True
-        self.sender.send_command("Y=3")
-        self.sender.send_command("Z=4", safety=other)
+        self.sender.send_command("y=3")
+        self.sender.send_command("z=4", safety=other)
         queued = list(self.sender._queue.queue)
         self.sender.cancel_guarded_motion(safety, sent, old)
         new.sendall.assert_not_called()
@@ -1669,25 +1871,25 @@ class SenderTests(unittest.TestCase):
         self.sender._queue.get.side_effect = queued + [StopIteration]
         with self.assertRaises(StopIteration):
             self.sender._send_loop()
-        self.assertEqual(new.sendall.call_args_list, [mock.call(b"Y=3"), mock.call(b"Z=4")])
+        self.assertEqual(new.sendall.call_args_list, [mock.call(b"y=3\r\n"), mock.call(b"z=4\r\n")])
         self.assertTrue(self.sender.idle)
 
     def test_current_flow_cancel_only_qs_bound_socket_without_draining_other_items(self):
         safety, sent = threading.Event(), threading.Event()
         safety.set()
         sent.set()
-        self.sender.send_command("X=-5", safety=safety, sent_event=sent)
-        self.sender.send_command("Y=9")
+        self.sender.send_command("x=-5", safety=safety, sent_event=sent)
+        self.sender.send_command("y=9")
         queued = list(self.sender._queue.queue)
         self.sender.cancel_guarded_motion(safety, sent, self.sender.sock)
-        self.sender.sock.sendall.assert_called_once_with(b"q")
+        self.sender.sock.sendall.assert_called_once_with(b"q\r\n")
         self.assertEqual(list(self.sender._queue.queue), queued)
         self.sender._queue = mock.Mock()
         self.sender._queue.get.side_effect = queued + [StopIteration]
         with self.assertRaises(StopIteration):
             self.sender._send_loop()
         self.assertEqual(self.sender.sock.sendall.call_args_list,
-                         [mock.call(b"q"), mock.call(b"Y=9")])
+                         [mock.call(b"q\r\n"), mock.call(b"y=9\r\n")])
         self.assertTrue(self.sender.idle)
 
     def test_revoke_guard_waits_for_sender_lock_and_has_no_callbacks(self):
@@ -1714,7 +1916,7 @@ class SenderTests(unittest.TestCase):
     def test_cancel_serializes_with_inflight_own_send_before_q(self):
         safety, sent = threading.Event(), threading.Event()
         safety.set()
-        self.sender.send_command("X=0", safety=safety, sent_event=sent)
+        self.sender.send_command("x=0", safety=safety, sent_event=sent)
         item = self.sender._queue.get_nowait()
         self.sender._queue = mock.Mock()
         self.sender._queue.get.side_effect = [item, StopIteration]
@@ -1723,7 +1925,7 @@ class SenderTests(unittest.TestCase):
 
         def send(data):
             sends.append(data)
-            if data == b"X=0":
+            if data == b"x=0\r\n":
                 entered.set()
                 if not release.wait(2):
                     raise AssertionError("test release timeout")
@@ -1751,15 +1953,15 @@ class SenderTests(unittest.TestCase):
                 cancel.join(2)
         self.assertFalse(thread.is_alive())
         self.assertFalse(cancel.is_alive())
-        self.assertEqual(sends, [b"X=0", b"q"])
+        self.assertEqual(sends, [b"x=0\r\n", b"q\r\n"])
         self.assertFalse(safety.is_set())
 
     def test_disconnected_or_cancelled_enqueue_is_rejected(self):
         safety = threading.Event()
-        self.assertFalse(self.sender.send_command("X=0", safety))
+        self.assertFalse(self.sender.send_command("x=0", safety))
         safety.set()
         self.sender.connected = False
-        self.assertFalse(self.sender.send_command("X=0", safety))
+        self.assertFalse(self.sender.send_command("x=0", safety))
         self.assertTrue(self.sender.idle)
 
 

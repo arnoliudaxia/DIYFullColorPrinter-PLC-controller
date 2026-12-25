@@ -2,11 +2,11 @@
 """
 设备远程控制程序
 协议：TCP / ASCII 指令
-  轴移动:  x=100 (绝对)  x+10 / x-5 (增量)，X/Y/Z 大小写均可
+  轴移动:  x=100 (绝对)  x+10 / x-5 (增量)，轴指令字母使用小写（y/z 同理）
   UV 灯:   D (状态翻转)
   滚子:    G (状态翻转)
 设备每隔几秒主动上报状态帧，例如：
-  POS:X=+014.88,Y=+000.00,Z=+000.00,D=0,G=0
+  POS:X=+014.88,Y=+000.00,Z=+000.00,A=+000.00,B=+000.00,D=0,G=0,CMD=IDLE
  行程范围: X [-38, 232]  Y [-7, 123]  Z [-65, 119.5]
  多条指令间隔 >= 50ms（程序内置发送队列自动保证）
 
@@ -387,10 +387,21 @@ FINISH_SOUND = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 INK_WARNING_SOUND = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  "assets", "warning.mp3")
 
-# 状态帧: POS:X=+014.88,Y=+000.00,Z=+000.00,D=0,G=0
+# 状态帧: POS:X=+014.88,Y=+000.00,Z=+000.00,A=+000.00,B=+000.00,D=0,G=0,CMD=IDLE
 STATUS_PATTERN = re.compile(
     r"POS:X=([+-]?\d+(?:\.\d+)?),Y=([+-]?\d+(?:\.\d+)?),Z=([+-]?\d+(?:\.\d+)?)"
-    r",D=(\d+),G=(\d+)")
+    r",A=([+-]?\d+(?:\.\d+)?),B=([+-]?\d+(?:\.\d+)?)"
+    r",D=(\d+),G=(\d+),CMD=([A-Z0-9_]+)")
+
+# 命令回报以换行结束（或紧接 POS 帧），避免把分包中的错误码截短。
+COMMAND_REPLY_PATTERN = re.compile(
+    r"(?<![A-Z0-9_])(OK|ERR,[^\r\n]+?)(?=\r?\n|POS:)")
+
+
+def command_frame(cmd: str) -> bytes:
+    """新 PLC 协议按 CRLF 分帧；统一补齐结束符，避免命令滞留缓冲。"""
+    data = cmd.encode("ascii")
+    return data if data.endswith(b"\n") else data + b"\r\n"
 
 
 def fmt_pos(value: float) -> str:
@@ -432,18 +443,30 @@ def make_progress_handler(window):
 # ---------- TCP 收发器 ----------
 
 class TcpSender:
-    """TCP 连接 + 发送队列（指令间隔 >= 50ms）+ 接收线程（状态帧）"""
+    """TCP 连接 + 发送队列（指令间隔 >= 50ms）+ 接收线程（状态/命令回报）"""
 
-    def __init__(self, on_sent, on_state_change, on_receive):
+    ACK_TIMEOUT = 0.5  # 秒；PLC 回报没有命令编号，同一连接一次只等一条
+    # 只重发绝对位置和有效速度。相对位移、D/G 翻转重复执行会改变结果。
+    RETRYABLE = re.compile(r"(?:[xyz]=[+-]?\d+(?:\.\d+)?|[Vv]=(?:[1-9]\d?|100))")
+
+    def __init__(self, on_sent, on_state_change, on_receive, on_response=None,
+                 on_motion_error=None):
         self.sock = None
         self.connected = False
         self._queue = queue.Queue()
         self._worker = None
         self._outstanding = 0
         self._lock = threading.Lock()
+        self._ack = threading.Condition(self._lock)
+        self._waiting_since = None
+        self._reply = None
+        self._generation = 0
+        self._motion_generation = 0
         self.on_sent = on_sent                  # func(str) 指令已发出
         self.on_state_change = on_state_change  # func(bool, str)
-        self.on_receive = on_receive            # func(str, socket, monotonic) 收到设备数据
+        self.on_receive = on_receive            # func(str, socket, monotonic) 收到状态帧
+        self.on_response = on_response          # func(str, socket) 收到 OK / ERR,...
+        self.on_motion_error = on_motion_error
 
     def connect(self, host: str, port: int) -> bool:
         try:
@@ -470,6 +493,7 @@ class TcpSender:
                 return
             self.connected = False
             sock, self.sock = self.sock, None
+            self._ack.notify_all()
         if sock:
             try:
                 sock.close()
@@ -485,28 +509,37 @@ class TcpSender:
     def send_command(self, cmd: str, safety=None, on_sent=None, sent_event=None):
         """入队不是到位确认；维护命令额外绑定取消标记、socket 和发送回调。"""
         with self._lock:
-            if safety is not None and (not self.connected or self.sock is None
-                                       or not safety.is_set()):
+            if (not self.connected or self.sock is None
+                    or (safety is not None and not safety.is_set())):
                 return False
             self._outstanding += 1
-            self._queue.put((cmd, safety, self.sock, on_sent, sent_event))
+            motion = self._motion_generation if re.match(r"[xyzVv][=+-]", cmd) else None
+            self._queue.put((cmd, safety, self.sock, on_sent, sent_event, self._generation, motion))
         return True
+
+    def cancel_motion(self):
+        """撤销旧流程的排队运动和重试，不影响灯和滚子开关。"""
+        with self._ack:
+            self._motion_generation += 1
+            self._ack.notify_all()
 
     def revoke_guard(self, safety):
         """纯 Python 失效 hook：只拿发送锁撤销 guard，不回调、不操作 Tk。"""
-        with self._lock:
+        with self._ack:
             safety.clear()
+            self._ack.notify_all()
 
     def cancel_guarded_motion(self, safety, sent_event, expected_sock):
         """仅停止本流程绑定的 PLC；不清通用队列，不触碰重连后的新 socket。"""
         sent = False
         error = None
-        with self._lock:
+        with self._ack:
             safety.clear()
+            self._ack.notify_all()
             if (expected_sock is not None and self.connected
                     and self.sock is expected_sock and sent_event.is_set()):
                 try:
-                    expected_sock.sendall(CMD_ESTOP.encode("ascii"))
+                    expected_sock.sendall(command_frame(CMD_ESTOP))
                     sent = True
                 except OSError as e:
                     error = e
@@ -519,19 +552,20 @@ class TcpSender:
 
     def send_urgent(self, cmd: str):
         """急停指令：清空队列、立即发送，绕过 50ms 间隔"""
-        while True:
-            try:
-                self._queue.get_nowait()
-                with self._lock:
-                    self._outstanding -= 1
-            except queue.Empty:
-                break
         try:
-            # 与已出队运动串行：q 之后绝不再发送已取消的维护运动。
-            with self._lock:
+            with self._ack:
+                # 同时作废已出队但尚未发送、以及正在等 OK 的指令。
+                self._generation += 1
+                self._ack.notify_all()
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                        self._outstanding -= 1
+                    except queue.Empty:
+                        break
                 sock = self.sock if self.connected else None
                 if sock is not None:
-                    sock.sendall(cmd.encode("ascii"))
+                    sock.sendall(command_frame(cmd))
             if sock is None:
                 self.on_state_change(False, f"未连接，急停指令未发送: {cmd}")
                 return
@@ -540,35 +574,73 @@ class TcpSender:
             self.on_state_change(False, f"急停发送失败: {e}")
             self.disconnect(expected_sock=sock)
 
+    def _record_reply(self, response, sock, received_at):
+        # 直接唤醒发送线程，不等待 Tk。只收本次发送后、原连接上的首条回复。
+        with self._ack:
+            if (self.connected and sock is self.sock and self._waiting_since is not None
+                    and received_at >= self._waiting_since and self._reply is None):
+                self._reply = response
+                self._ack.notify_all()
+        if self.on_response is not None:
+            self.on_response(response, sock)
+
+    def _send_one(self, cmd, safety, sock, callback, sent_event, generation, motion):
+        def cancelled():
+            return (not self.connected or self.sock is not sock or generation != self._generation
+                    or (motion is not None and motion != self._motion_generation)
+                    or (safety is not None and not safety.is_set()))
+
+        # 编码器维护有独立的发送时间、停稳及取消协议，不跨阶段重复发运动。
+        retry = sent_event is None and self.RETRYABLE.fullmatch(cmd) is not None
+        frame = command_frame(cmd)
+        first = True
+        rejected = None
+        while True:
+            with self._ack:
+                if cancelled():
+                    return
+                if first:
+                    self._reply = None
+                    self._waiting_since = time.monotonic()
+                    if sent_event is not None:
+                        sent_event.set()
+                elif self._reply is not None:
+                    # 超时后、重发前刚好收到确认，也不能再发一次。
+                    break
+                sock.sendall(frame)
+                sent_at = time.monotonic()
+            if first and callback is not None:
+                callback(sent_at)
+            self.on_sent(cmd)
+            with self._ack:
+                if self._ack.wait_for(lambda: self._reply is not None or cancelled(),
+                                      timeout=self.ACK_TIMEOUT) or not retry:
+                    break
+            first = False
+            if self.on_response is not None:
+                self.on_response(f"等待 OK 超时，准备重发 {cmd}", sock)
+        with self._ack:
+            if not cancelled() and motion is not None and self._reply and self._reply != "OK":
+                # 明确拒绝不是丢包；例如 V 被拒绝时不得继续下发排队的 x。
+                self._motion_generation += 1
+                rejected = self._reply
+        if rejected and self.on_motion_error is not None:
+            self.on_motion_error(cmd, rejected, sock)
+        # 最小间隔从实际发送算起，而非从收到 OK 算起。
+        time.sleep(max(0, MIN_INTERVAL - (time.monotonic() - sent_at)))
+
     def _send_loop(self):
         while True:
-            cmd, safety, queued_sock, callback, sent_event = self._queue.get()
+            item = self._queue.get()
             try:
-                with self._lock:
-                    sock = self.sock if self.connected else None
-                    valid = (safety is None or
-                             (safety.is_set() and sock is queued_sock))
-                    if sock is not None and valid:
-                        if sent_event is not None:
-                            # sendall 失败也可能已部分下发，必须保守视作自身运动已发。
-                            sent_event.set()
-                        sock.sendall(cmd.encode("ascii"))
-                        sent_at = time.monotonic()
-                    else:
-                        sock = None
-                if sock is not None:
-                    if callback is not None:
-                        callback(sent_at)
-                    self.on_sent(cmd)
-                elif safety is None:
-                    self.on_state_change(False, f"未连接，指令被丢弃: {cmd}")
+                self._send_one(*item)
             except OSError as e:
                 self.on_state_change(False, f"发送失败: {e}")
-                self.disconnect(expected_sock=sock)
+                self.disconnect(expected_sock=item[2])
             finally:
                 with self._lock:
+                    self._waiting_since = None
                     self._outstanding -= 1
-            time.sleep(MIN_INTERVAL)
 
     def _recv_loop(self, sock):
         """接收时间和 socket 一起交付，避免旧连接/排队的 POS 确认新运动。"""
@@ -588,16 +660,27 @@ class TcpSender:
                     buffer_received_at = received_at
                 previous_length = len(buffer)
                 buffer += data.decode("ascii", errors="replace")
-                # 状态帧无结束符，按完整帧匹配后从缓冲区移除
+                # POS 无结束符，命令回报以换行结束；混合到达时按先后逐个取出。
                 while True:
-                    m = STATUS_PATTERN.search(buffer)
-                    if not m:
+                    pos_match = STATUS_PATTERN.search(buffer)
+                    reply_match = COMMAND_REPLY_PATTERN.search(buffer)
+                    if pos_match is None and reply_match is None:
                         break
+                    use_pos = (pos_match is not None and
+                               (reply_match is None or pos_match.start() < reply_match.start()))
+                    m = pos_match if use_pos else reply_match
                     frame_received_at = (received_at if m.start() >= previous_length
                                          else buffer_received_at)
-                    self.on_receive(m.group(0), sock, frame_received_at)
-                    previous_length = max(0, previous_length - m.end())
+                    if use_pos:
+                        self.on_receive(m.group(0), sock, frame_received_at)
+                    else:
+                        self._record_reply(m.group(1), sock, frame_received_at)
                     buffer = buffer[m.end():]
+                    previous_length = max(0, previous_length - m.end())
+                    buffer_received_at = received_at
+                # 不让上一帧单独到达的换行影响下一个分包回报的接收时间。
+                buffer = buffer.lstrip("\r\n")
+                if not previous_length:
                     buffer_received_at = received_at
                 # 防止异常数据无限堆积
                 if len(buffer) > 4096:
@@ -940,6 +1023,8 @@ class MainWindow(tk.Tk):
             on_sent=self._on_sent,
             on_state_change=self._on_state_change,
             on_receive=self._on_status,
+            on_response=self._on_plc_response,
+            on_motion_error=self._on_plc_motion_error,
         )
 
         self.scan = ScanClient(
@@ -1317,6 +1402,7 @@ class MainWindow(tk.Tk):
 
     def _on_scan_state(self, connected: bool, msg: str, channel=None):
         def update():
+            lost_channel = not connected and channel is not None and channel is self._scan_event_channel
             if channel is not None:
                 if connected:
                     self._scan_event_channel = channel
@@ -1327,6 +1413,8 @@ class MainWindow(tk.Tk):
             current_connected = self.scan.connected
             if self._pass_preview_applied is not None and self.scan.sock is not self._pass_preview_applied[0]:
                 self._abort_pass_preview("MFC 连接切换，无法确认已预移的 PASS")
+            elif lost_channel and self._auto_active and self._auto_mode == "server":
+                self._abort_pass_preview("MFC 已断开，取消排队运动和指令重试")
             elif self._pass_preview is not None and self.scan.sock is not self._pass_preview[0]:
                 self._pass_preview = None
             if (getattr(self, "_reset_workflow", None) is not None
@@ -1754,7 +1842,7 @@ class MainWindow(tk.Tk):
             return False
         workflow = self._reset_workflow
         return self.sender.send_command(
-            f"X={fmt_pos(target)}", safety=self._reset_safety,
+            f"x={fmt_pos(target)}", safety=self._reset_safety,
             on_sent=lambda sent_at: self._post_ui(
                 workflow.motion_sent, token, phase, sent_at),
             sent_event=self._reset_motion_sent)
@@ -1800,7 +1888,7 @@ class MainWindow(tk.Tk):
             return
         if not self._check_range(axis, target):
             return
-        self.sender.send_command(f"{axis}={fmt_pos(target)}")
+        self.sender.send_command(f"{axis.lower()}={fmt_pos(target)}")
         self._wait_target(axis, target)
 
     def _move_to(self, axis: str, target: float):
@@ -1809,7 +1897,7 @@ class MainWindow(tk.Tk):
             return
         if not self._check_range(axis, target):
             return
-        self.sender.send_command(f"{axis}={fmt_pos(target)}")
+        self.sender.send_command(f"{axis.lower()}={fmt_pos(target)}")
         self._wait_target(axis, target)
 
     def _jog(self, axis: str, direction: int):
@@ -1824,7 +1912,7 @@ class MainWindow(tk.Tk):
         target = self.positions[axis] + delta
         if not self._check_range(axis, target):
             return
-        self.sender.send_command(f"{axis}{'+' if delta >= 0 else '-'}{fmt_pos(abs(delta))}")
+        self.sender.send_command(f"{axis.lower()}{'+' if delta >= 0 else '-'}{fmt_pos(abs(delta))}")
         self._wait_target(axis, target)
 
     # ---------- 运动锁定（按轴独立） ----------
@@ -1880,7 +1968,7 @@ class MainWindow(tk.Tk):
             if not self._auto_active or self._pending.get(axis) != target:
                 return  # 已到位、目标已变更或循环已结束
             # 设备只接受两位小数的坐标，浮点目标值必须格式化后再发送
-            cmd = f"{axis}={target:.2f}"
+            cmd = f"{axis.lower()}={target:.2f}"
             self._append_log(
                 f"[自动] {axis} 轴 {timeout_ms} ms 内未到位，"
                 f"重新发送指令 {cmd}\n")
@@ -1981,6 +2069,7 @@ class MainWindow(tk.Tk):
     def _reset_workflow_pause(self):
         """停止、完成或断开时清除暂停状态。"""
         self._workflow_paused = False
+        self.sender.cancel_motion()
         self._clear_pass_preview()
         self.pause_btn.config(text="暂停")
 
@@ -2031,7 +2120,7 @@ class MainWindow(tk.Tk):
             return
         self._prehome_pending_start = False
         self._append_log(f"[自动] 移动 X 到起始位置 {fmt_pos(X_HOME)}\n")
-        self.sender.send_command(f"X={fmt_pos(X_HOME)}")
+        self.sender.send_command(f"x={fmt_pos(X_HOME)}")
         self._wait_target("X", X_HOME)
         self._auto_uv_update()
 
@@ -2050,6 +2139,7 @@ class MainWindow(tk.Tk):
         if self._pass_preview_applied is not None:
             self._abort_pass_preview("新任务到达时，上一任务已预移的 Y 尚未确认")
             return
+        self.sender.cancel_motion()
         self._pass_preview = None
         self._pending.clear()
         self._cancel_all_axis_retries()
@@ -2248,7 +2338,7 @@ class MainWindow(tk.Tk):
             self._append_log(
                 f"[自动] 维护闪喷前 X 正向偏移 {fmt_pos(FLASH_X_OFFSET)} "
                 f"-> {fmt_pos(target)}，等待到位后开启闪喷\n")
-            self.sender.send_command(f"X+{fmt_pos(FLASH_X_OFFSET)}")
+            self.sender.send_command(f"x+{fmt_pos(FLASH_X_OFFSET)}")
             self._wait_target("X", target)
             self._auto_uv_update()
             return
@@ -2281,7 +2371,7 @@ class MainWindow(tk.Tk):
             self._start_server_stop_wait()
             return
         self._auto_leg = "home"
-        self.sender.send_command(f"X={fmt_pos(X_HOME)}")
+        self.sender.send_command(f"x={fmt_pos(X_HOME)}")
         self._wait_target("X", X_HOME)
         self._auto_uv_update()
 
@@ -2298,7 +2388,7 @@ class MainWindow(tk.Tk):
             self._append_log(
                 f"[自动] Z 轴下降超出行程，跳过: 目标 {fmt_pos(target)}\n")
             return
-        self.sender.send_command(f"Z-{fmt_pos(X_CYCLE_Z_STEP)}")
+        self.sender.send_command(f"z-{fmt_pos(X_CYCLE_Z_STEP)}")
         self._append_log(
             f"[自动] X 循环计数达 {X_CYCLE_COUNT_LIMIT}，"
             f"Z 轴下降 {fmt_pos(X_CYCLE_Z_STEP)} -> {fmt_pos(target)}\n")
@@ -2317,7 +2407,7 @@ class MainWindow(tk.Tk):
                     f"[{fmt_pos(AXIS_LIMITS['Z'][0])}, {fmt_pos(AXIS_LIMITS['Z'][1])}]")
                 return
             self._auto_leg = "layer_zstep"
-            self.sender.send_command(f"Z-{fmt_pos(X_CYCLE_Z_STEP)}")
+            self.sender.send_command(f"z-{fmt_pos(X_CYCLE_Z_STEP)}")
             self._wait_target("Z", target)
             self._append_log(
                 f"[自动] 打印到第 {layer} 层（达到 {X_CYCLE_COUNT_LIMIT} 的倍数），"
@@ -2333,9 +2423,14 @@ class MainWindow(tk.Tk):
                 f"Y 初始位置 {fmt_pos(self._y_start)} 超出行程")
             return
         self._auto_leg = "layer_yhome"
+        # prehome 已经回过 Y；当前连接确实上报了相同位置时，不再排第二条 y=50。
+        if (self.sender.connected and self._plc_status_socket is self.sender.sock
+                and self.positions["Y"] == self._y_start):
+            self._auto_advance()
+            return
         self._append_log(
             f"[自动] 新层开始，Y 移动到初始位置 {fmt_pos(self._y_start)}\n")
-        self.sender.send_command(f"Y={fmt_pos(self._y_start)}")
+        self.sender.send_command(f"y={fmt_pos(self._y_start)}")
         self._wait_target("Y", self._y_start, retry_timeout_ms=Y_TIMEOUT_MS)
         self._auto_uv_update()
 
@@ -2357,10 +2452,12 @@ class MainWindow(tk.Tk):
     def _begin_x_end_motion(self):
         """去程始终使用 x_end；自动 UV 只控制灯。"""
         self._auto_leg = "end"
+        if self._auto_mode == "server":
+            self.status_var.set(f"PASS {self._pass_current}/{self._pass_total}，等待 X 到达 {fmt_pos(X_END)} mm")
         self._set_x_speed(X_SPEED_OUTBOUND)
         self._append_log(
             f"[自动] 使用配置文件的 X 终点位置 {fmt_pos(X_END)}\n")
-        self.sender.send_command(f"X={fmt_pos(X_END)}")
+        self.sender.send_command(f"x={fmt_pos(X_END)}")
         self._wait_target("X", X_END)
 
     def _receive_pass_preview(self, channel, layer, previous, upcoming, total, step):
@@ -2399,7 +2496,7 @@ class MainWindow(tk.Tk):
             return
         guard = threading.Event()
         guard.set()
-        if not self.sender.send_command(f"Y={target:.2f}", safety=guard):
+        if not self.sender.send_command(f"y={target:.2f}", safety=guard):
             self._abort_pass_preview("无法发送预移 Y 命令，检查 PLC 连接")
             return
         self._preview_y_guard = guard
@@ -2492,19 +2589,20 @@ class MainWindow(tk.Tk):
                 f"[自动] PASS STEP={step} μm，四舍五入为 0.00 mm，跳过 Y 移动\n")
             self._begin_x_end_motion()
             return
-        y_target = self.positions["Y"] + step_mm
+        # 只计算一次绝对目标。ACK 丢失时重发同一坐标，不会再走一遍 STEP。
+        y_target = round(self.positions["Y"] + step_mm, 2)
         if not (AXIS_LIMITS["Y"][0] <= y_target <= AXIS_LIMITS["Y"][1]):
             self._auto_abort(
                 f"PASS STEP 后 Y 目标 {fmt_pos(y_target)} 超出行程 "
                 f"[{fmt_pos(AXIS_LIMITS['Y'][0])}, {fmt_pos(AXIS_LIMITS['Y'][1])}]")
             return
-        sign = "+" if step_mm > 0 else "-"
-        distance = f"{abs(step_mm):.2f}"
         self._auto_leg = "pass_ystep"
+        self.status_var.set(f"PASS {current}/{total}，等待 Y 到达 {y_target:.2f} mm")
         self._append_log(
-            f"[自动] PASS STEP={step} μm，四舍五入后 Y 相对移动 {sign}{distance} mm "
-            f"-> {fmt_pos(y_target)}\n")
-        self.sender.send_command(f"Y{sign}{distance}")
+            f"[自动] PASS STEP={step} μm，Y 步进 {step_mm:+.2f} mm，绝对目标 {y_target:.2f}\n")
+        if not self.sender.send_command(f"y={y_target:.2f}"):
+            self._auto_abort("无法发送 PASS 的 Y 目标，PLC 连接已失效")
+            return
         self._wait_target("Y", y_target, retry_timeout_ms=Y_TIMEOUT_MS)
         self._auto_uv_update()
 
@@ -2519,7 +2617,7 @@ class MainWindow(tk.Tk):
             f"[自动] PASS {self._pass_current}/{self._pass_total} 完成，"
             f"X 返回起始位置 {fmt_pos(X_HOME)}，到位后判断 CURRENT < TOTAL\n")
         self._set_x_speed(X_SPEED_RETURN)
-        self.sender.send_command(f"X={fmt_pos(X_HOME)}")
+        self.sender.send_command(f"x={fmt_pos(X_HOME)}")
         self._wait_target("X", X_HOME)
         self._apply_pass_preview()
         self._auto_uv_update()
@@ -2612,7 +2710,7 @@ class MainWindow(tk.Tk):
             self._auto_leg = "prehome_yhome"
             self._append_log(
                 f"[自动] prehome 完成，移动 Y 到起始位置 {fmt_pos(Y_HOME)}\n")
-            self.sender.send_command(f"Y={fmt_pos(Y_HOME)}")
+            self.sender.send_command(f"y={fmt_pos(Y_HOME)}")
             self._wait_target("Y", Y_HOME, retry_timeout_ms=Y_TIMEOUT_MS)
             return True
         if self._auto_leg == "prehome_yhome":
@@ -2644,7 +2742,7 @@ class MainWindow(tk.Tk):
             self._try_start_pass()
             return True
         if self._auto_leg == "pass_ystep":
-            # 当前 PASS 的 Y 相对移动到位后，再执行动态 X 终点流程。
+            # 当前 PASS 的 Y 绝对目标到位后，再执行动态 X 终点流程。
             if self._pending:
                 # 防御性检查：Y 未确认到位时不得发送 X。
                 return True
@@ -2700,13 +2798,13 @@ class MainWindow(tk.Tk):
             self._update_auto_counts()
             self._auto_leg = "home"
             self._set_x_speed(X_SPEED_RETURN)
-            self.sender.send_command(f"X={fmt_pos(X_HOME)}")
+            self.sender.send_command(f"x={fmt_pos(X_HOME)}")
             self._wait_target("X", X_HOME)
             return True
         if self._auto_leg == "ystep":
             # Y 步进完成 -> 开始下一次内循环，向终点运动
             self._auto_leg = "end"
-            self.sender.send_command(f"X={fmt_pos(X_END)}")
+            self.sender.send_command(f"x={fmt_pos(X_END)}")
             self._wait_target("X", X_END)
             return True
         if self._auto_leg == "yback":
@@ -2715,7 +2813,7 @@ class MainWindow(tk.Tk):
             self._update_cycle_info()
             self._append_log(f"[自动] 开始新一组内循环（大循环剩余 {self._outer_remaining}）\n")
             self._auto_leg = "end"
-            self.sender.send_command(f"X={fmt_pos(X_END)}")
+            self.sender.send_command(f"x={fmt_pos(X_END)}")
             self._wait_target("X", X_END)
             return True
         # leg == "home": 回到起始 -> 完成一次内循环
@@ -2726,7 +2824,7 @@ class MainWindow(tk.Tk):
             if self._auto_ystep == 0:
                 # Y 步进为 0：不移动 Y，直接开始下一次内循环
                 self._auto_leg = "end"
-                self.sender.send_command(f"X={fmt_pos(X_END)}")
+                self.sender.send_command(f"x={fmt_pos(X_END)}")
                 self._wait_target("X", X_END)
                 return True
             # 下一次内循环之前，Y 轴按配置方向步进
@@ -2740,7 +2838,7 @@ class MainWindow(tk.Tk):
             sign = "+" if Y_STEP_DIR > 0 else "-"
             self._append_log(f"[自动] Y 步进 {sign}{fmt_pos(self._auto_ystep)} -> {fmt_pos(y_target)}\n")
             self.sender.send_command(
-                f"Y{sign}{fmt_pos(self._auto_ystep)}")
+                f"y{sign}{fmt_pos(self._auto_ystep)}")
             self._wait_target("Y", y_target, retry_timeout_ms=Y_TIMEOUT_MS)
             return True
         # 本组内循环全部完成
@@ -2755,10 +2853,11 @@ class MainWindow(tk.Tk):
             self._append_log(
                 f"[自动] 本组完成，Y 回到起始位置 {fmt_pos(self._y_start)}"
                 f"（大循环剩余 {self._outer_remaining}）\n")
-            self.sender.send_command(f"Y={fmt_pos(self._y_start)}")
+            self.sender.send_command(f"y={fmt_pos(self._y_start)}")
             self._wait_target("Y", self._y_start, retry_timeout_ms=Y_TIMEOUT_MS)
             return True
         # 全部完成
+        self.sender.cancel_motion()
         self._auto_active = False
         self._auto_mode = None
         self._outer_remaining = 0
@@ -2887,7 +2986,7 @@ class MainWindow(tk.Tk):
         if not m:
             return
         x, y, z = float(m.group(1)), float(m.group(2)), float(m.group(3))
-        uv, roller = int(m.group(4)) != 0, int(m.group(5)) != 0
+        uv, roller = int(m.group(6)) != 0, int(m.group(7)) != 0
 
         def update():
             if not self.sender.connected or channel is not self.sender.sock:
@@ -2912,6 +3011,25 @@ class MainWindow(tk.Tk):
                 self._auto_uv_position_check(x)
                 self._check_arrival()
                 self._send_deferred_uv()
+        self._post_ui(update)
+
+    def _on_plc_response(self, response: str, channel=None):
+        """显示 PLC 的 OK / ERR 回报；到位确认仍只由新 POS 驱动。"""
+        def update():
+            if not self.sender.connected or channel is not self.sender.sock:
+                return
+            self._append_log(f"[PLC 回报] {response}\n")
+        self._post_ui(update)
+
+    def _on_plc_motion_error(self, cmd, response, channel):
+        def update():
+            if not self.sender.connected or channel is not self.sender.sock:
+                return
+            reason = f"PLC 拒绝 {cmd}：{response}"
+            if self._encoder_active():
+                self._abort_encoder_reset(reason)
+            elif self._auto_active:
+                self._abort_pass_preview(reason)
         self._post_ui(update)
 
     def _on_state_change(self, connected: bool, msg: str):
