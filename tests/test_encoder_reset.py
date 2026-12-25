@@ -22,7 +22,7 @@ NS = dict(tk=types.SimpleNamespace(Tk=object), threading=threading, queue=queue,
           EncoderResetWorkflow=EncoderResetWorkflow, X_ZERO=0, X_HOME=-5, Y_HOME=0,
           fmt_pos=lambda value: f"{value:g}",
           SCAN_READY="NETSCAN_SERVER_READY", CMD_FLASH="FLASH",
-          FLASH_WAIT_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000,
+          TIMED_FLASH_ACK_TIMEOUT_MS=5000, TIMED_FLASH_MS=2000,
           Y_TIMEOUT_MS=0, X_END=200,
           X_SPEED_OUTBOUND=100, X_SPEED_RETURN=100, CMD_UV_LAMP="D")
 for node in TREE.body:

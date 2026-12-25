@@ -55,11 +55,9 @@ step = 0.20
 # 闪喷：interval 为累计多少次 X 到达终点后执行一次维护闪喷（仅在此处设置）
 # 维护闪喷与「闪喷 2 秒」按钮共用固定 2 秒的流程
 # x_offset 为开启维护闪喷前 X 轴正向偏移量 (mm)
-# wait_timeout_ms 为定时闪喷开、关命令各自的确认超时 (ms)
 [flash]
-interval = 50
+interval = 300
 x_offset=5
-wait_timeout_ms = 5000
 
 [press_ink]
 durations = [5, 10] # 压墨时长配置 (s)

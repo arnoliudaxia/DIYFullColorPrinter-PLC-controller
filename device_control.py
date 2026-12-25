@@ -258,8 +258,8 @@ def _load_z_step(cfg: dict):
 
 
 TIMED_FLASH_MS = 2000
+TIMED_FLASH_ACK_TIMEOUT_MS = 5000  # 共用定时闪喷的开、关确认保护
 _DEFAULT_FLASH_X_OFFSET = 0.0
-_DEFAULT_FLASH_WAIT_TIMEOUT_MS = 2000
 
 
 def _load_flash_interval(cfg: dict) -> int:
@@ -287,18 +287,6 @@ def _load_flash_x_offset(cfg: dict) -> float:
     except (KeyError, TypeError, ValueError):
         offset = _DEFAULT_FLASH_X_OFFSET
     return offset
-
-
-def _load_flash_wait_timeout(cfg: dict) -> int:
-    """定时闪喷开、关命令各自等待 MFC 确认的超时时间（ms）。"""
-    ms = _DEFAULT_FLASH_WAIT_TIMEOUT_MS
-    try:
-        ms = int(float(cfg["flash"]["wait_timeout_ms"]))
-        if ms < 0:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        pass
-    return ms
 
 
 _DEFAULT_PRESS_Z_PRESET = 70.0
@@ -376,7 +364,6 @@ JOG_STEPS = _load_jog_steps(_CONFIG)
 X_CYCLE_COUNT_LIMIT, X_CYCLE_Z_STEP = _load_z_step(_CONFIG)
 FLASH_INTERVAL_DEFAULT = _load_flash_interval(_CONFIG)
 FLASH_X_OFFSET = _load_flash_x_offset(_CONFIG)
-FLASH_WAIT_TIMEOUT_MS = _load_flash_wait_timeout(_CONFIG)
 PRESS_INK_Z_PRESET = _load_press_ink(_CONFIG)
 PRESS_INK_DURATIONS = _load_press_ink_durations(_CONFIG)
 PRINT_Z = _load_print_z(_CONFIG)
@@ -1389,7 +1376,7 @@ class MainWindow(tk.Tk):
 
     def _wait_timed_flash_reply(self):
         self._timed_flash_reply_after = self.after(
-            FLASH_WAIT_TIMEOUT_MS,
+            TIMED_FLASH_ACK_TIMEOUT_MS,
             lambda: self._finish_timed_flash(False, "MFC 闪喷确认超时，请检查 MFC 状态"))
 
     def _clear_timed_flash_timer(self, attr):
